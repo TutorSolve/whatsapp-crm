@@ -583,3 +583,282 @@ def test_block_and_unblock_conversation_api(client, mock_db_client, mocker):
     unblock_res = client.post(f'/api/conversations/{conv.id}/unblock')
     assert unblock_res.status_code == 200
     assert unblock_res.json["status"] == "success"
+
+
+def test_get_conversations_server_search_finds_older_chats_and_ranks(client, mock_db_client):
+    from datetime import datetime, timezone, timedelta
+
+    admin = User(email="searchadmin@test.com", full_name="Admin", password_hash=hash_password("password"), role="ADMIN")
+    mock_db_client.collection("users").document(admin.id).set(admin.to_dict())
+    client.post('/api/auth/login', json={"email": "searchadmin@test.com", "password": "password"})
+
+    now = datetime.now(timezone.utc)
+    # Create 25 recent dummy conversations so target conversations fall outside default page limit=20
+    for i in range(25):
+        c_dummy = Customer(
+            id=f"cust_dummy_{i}",
+            phone_hash=hash_phone(f"90000{i:05d}"),
+            real_phone_number_encrypted=encrypt_phone(f"90000{i:05d}"),
+            masked_id=f"ZZZ{1000 + i}",
+            whatsapp_name=f"Other Lead {i}",
+        )
+        mock_db_client.collection("customers").document(c_dummy.id).set(c_dummy.to_dict())
+        conv_dummy = Conversation(
+            id=f"conv_dummy_{i}",
+            customer_id=c_dummy.id,
+            status="OPEN",
+            last_message_at=now - timedelta(minutes=i),
+        )
+        mock_db_client.collection("conversations").document(conv_dummy.id).set(conv_dummy.to_dict())
+
+    # Old target customers beyond page 1
+    c_target = Customer(
+        id="cust_target",
+        phone_hash=hash_phone("919876543210"),
+        real_phone_number_encrypted=encrypt_phone("919876543210"),
+        masked_id="ABF3030",
+        whatsapp_name="Rahul Sharma",
+    )
+    c_sub = Customer(
+        id="cust_sub",
+        phone_hash=hash_phone("919876543211"),
+        real_phone_number_encrypted=encrypt_phone("919876543211"),
+        masked_id="QWF3099",
+        whatsapp_name="Karan",
+    )
+    for c in (c_target, c_sub):
+        mock_db_client.collection("customers").document(c.id).set(c.to_dict())
+
+    conv_target = Conversation(
+        id="conv_target",
+        customer_id=c_target.id,
+        status="OPEN",
+        last_message_at=now - timedelta(days=30),
+    )
+    conv_sub = Conversation(
+        id="conv_sub",
+        customer_id=c_sub.id,
+        status="OPEN",
+        last_message_at=now - timedelta(days=20),
+    )
+    for conv in (conv_target, conv_sub):
+        mock_db_client.collection("conversations").document(conv.id).set(conv.to_dict())
+
+    # Exact code match
+    res_exact = client.get('/api/conversations?search=ABF3030')
+    assert res_exact.status_code == 200
+    assert [c["id"] for c in res_exact.json["data"]] == ["conv_target"]
+    assert "919876543210" not in str(res_exact.json["data"])
+
+    # Code substring match (F30)
+    res_sub = client.get('/api/conversations?search=F30')
+    assert res_sub.status_code == 200
+    assert {c["id"] for c in res_sub.json["data"]} == {"conv_target", "conv_sub"}
+
+    # Name prefix + fuzzy typo match
+    res_name = client.get('/api/conversations?search=Rah')
+    assert [c["id"] for c in res_name.json["data"]] == ["conv_target"]
+    res_fuzzy = client.get('/api/conversations?search=Rhaul')
+    assert [c["id"] for c in res_fuzzy.json["data"]] == ["conv_target"]
+
+    # Blank search falls back to normal paginated listing (limit=20)
+    res_blank = client.get('/api/conversations?search=%20%20')
+    assert res_blank.status_code == 200
+    assert len(res_blank.json["data"]) == 20
+
+
+def test_send_quoted_reply_text_and_media_and_guardrails(client, mock_db_client, mocker, monkeypatch):
+    monkeypatch.setattr("app.services.whatsapp_service.WHATSAPP_ACCESS_TOKEN", "fake_token")
+    monkeypatch.setattr("app.services.whatsapp_service.WHATSAPP_PHONE_NUMBER_ID", "12345")
+    mock_emit = mocker.patch("app.core.socket_events.socketio.emit")
+
+    agent = User(email="replyagent@test.com", full_name="Anita Agent", password_hash=hash_password("password"), role="AGENT")
+    mock_db_client.collection("users").document(agent.id).set(agent.to_dict())
+
+    c = Customer(
+        id="cust_reply",
+        phone_hash=hash_phone("919900112233"),
+        real_phone_number_encrypted=encrypt_phone("919900112233"),
+        masked_id="REP1001",
+        whatsapp_name="Student Priya",
+    )
+    mock_db_client.collection("customers").document(c.id).set(c.to_dict())
+
+    conv = Conversation(id="conv_reply", customer_id=c.id, status="OPEN")
+    mock_db_client.collection("conversations").document(conv.id).set(conv.to_dict())
+
+    orig_msg = Message(
+        id="msg_orig_1",
+        conversation_id=conv.id,
+        meta_message_id="wamid.orig.100",
+        sender_type="CUSTOMER",
+        message_type="TEXT",
+        text_body="What is the fee for Grade 10?",
+        direction="INBOUND",
+        delivery_status="DELIVERED",
+    )
+    note_msg = Message(
+        id="msg_note_1",
+        conversation_id=conv.id,
+        sender_type="INTERNAL_NOTE",
+        sender_id=agent.id,
+        message_type="TEXT",
+        text_body="Internal handoff note",
+        direction=None,
+        delivery_status="DELIVERED",
+    )
+    other_conv_msg = Message(
+        id="msg_other_conv",
+        conversation_id="conv_unrelated",
+        meta_message_id="wamid.other.999",
+        sender_type="CUSTOMER",
+        message_type="TEXT",
+        text_body="Wrong thread",
+        direction="INBOUND",
+        delivery_status="DELIVERED",
+    )
+    for m in (orig_msg, note_msg, other_conv_msg):
+        mock_db_client.collection("messages").document(m.id).set(m.to_dict())
+
+    client.post('/api/auth/login', json={"email": "replyagent@test.com", "password": "password"})
+
+    # Guardrail: cannot reply to internal note
+    bad_note = client.post(f'/api/conversations/{conv.id}/messages', json={
+        "text": "Replying to note",
+        "reply_to_message_id": note_msg.id,
+    })
+    assert bad_note.status_code == 400
+
+    # Guardrail: cannot reply to message in another conversation or missing message
+    bad_other = client.post(f'/api/conversations/{conv.id}/messages', json={
+        "text": "Replying across convs",
+        "reply_to_message_id": other_conv_msg.id,
+    })
+    assert bad_other.status_code == 400
+
+    # Happy path: text quoted reply sends Meta context.message_id and stores reply_to_*
+    send_resp = mocker.Mock(status_code=200)
+    send_resp.json.return_value = {"messages": [{"id": "wamid.out.reply1"}]}
+    send_resp.raise_for_status.return_value = None
+    mock_post = mocker.patch("requests.post", return_value=send_resp)
+
+    res = client.post(f'/api/conversations/{conv.id}/messages', json={
+        "text": "It is 5000 INR/month.",
+        "reply_to_message_id": orig_msg.id,
+    })
+    assert res.status_code == 200
+    data = res.json["data"]
+    assert data["reply_to_message_id"] == orig_msg.id
+    assert data["reply_to_preview"]["sender_label"] == "Student Priya"
+    assert "What is the fee for Grade 10?" in data["reply_to_preview"]["text_snippet"]
+    assert "919900112233" not in str(data["reply_to_preview"])
+
+    sent_payload = mock_post.call_args.kwargs["json"]
+    assert sent_payload["context"] == {"message_id": "wamid.orig.100"}
+
+    # Verify Socket.IO emission includes reply_to_*
+    emit_payload = mock_emit.call_args[0][1]
+    assert emit_payload["message"]["reply_to_message_id"] == orig_msg.id
+    assert emit_payload["message"]["reply_to_preview"]["text_snippet"] == data["reply_to_preview"]["text_snippet"]
+
+    # Verify GET /messages returns reply_to_*
+    list_res = client.get(f'/api/conversations/{conv.id}/messages')
+    assert list_res.status_code == 200
+    replied_item = next(m for m in list_res.json["data"] if m["id"] == data["id"])
+    assert replied_item["reply_to_message_id"] == orig_msg.id
+    assert replied_item["reply_to_preview"] == data["reply_to_preview"]
+
+    # Happy path: multipart media quoted reply also forwards context.message_id
+    upload_resp = mocker.Mock(status_code=200)
+    upload_resp.json.return_value = {"id": "media_999"}
+    upload_resp.raise_for_status.return_value = None
+    media_send_resp = mocker.Mock(status_code=200)
+    media_send_resp.json.return_value = {"messages": [{"id": "wamid.out.mediareply1"}]}
+    media_send_resp.raise_for_status.return_value = None
+    mock_post_media = mocker.patch("requests.post", side_effect=[upload_resp, media_send_resp])
+
+    import io
+    media_res = client.post(
+        f'/api/conversations/{conv.id}/messages',
+        data={
+            "file": (io.BytesIO(b"%PDF-1.4"), "brochure.pdf", "application/pdf"),
+            "text": "Here is the fee PDF",
+            "reply_to_message_id": orig_msg.id,
+        },
+        content_type='multipart/form-data',
+    )
+    assert media_res.status_code == 200
+    assert media_res.json["data"]["reply_to_message_id"] == orig_msg.id
+    assert mock_post_media.call_args_list[1].kwargs["json"]["context"] == {"message_id": "wamid.orig.100"}
+
+    # Legacy CRM message without meta_message_id: saves reply_to_* locally and omits Meta context
+    legacy_msg = Message(
+        id="msg_legacy_no_wamid",
+        conversation_id=conv.id,
+        meta_message_id=None,
+        sender_type="AGENT",
+        sender_id=agent.id,
+        message_type="TEXT",
+        text_body="Legacy message",
+        direction="OUTBOUND",
+        delivery_status="SENT",
+    )
+    mock_db_client.collection("messages").document(legacy_msg.id).set(legacy_msg.to_dict())
+    mock_post_legacy = mocker.patch("requests.post", return_value=send_resp)
+    legacy_res = client.post(f'/api/conversations/{conv.id}/messages', json={
+        "text": "Following up on legacy",
+        "reply_to_message_id": legacy_msg.id,
+    })
+    assert legacy_res.status_code == 200
+    assert legacy_res.json["data"]["reply_to_message_id"] == legacy_msg.id
+    assert "context" not in mock_post_legacy.call_args.kwargs["json"]
+
+
+def test_get_conversations_server_search_supports_cursor_pagination(client, mock_db_client):
+    from datetime import datetime, timezone, timedelta
+
+    admin = User(email="searchpage@test.com", full_name="Admin", password_hash=hash_password("password"), role="ADMIN")
+    mock_db_client.collection("users").document(admin.id).set(admin.to_dict())
+    client.post('/api/auth/login', json={"email": "searchpage@test.com", "password": "password"})
+
+    now = datetime.now(timezone.utc)
+    for i in range(25):
+        c = Customer(
+            id=f"cust_page_{i:02d}",
+            phone_hash=hash_phone(f"98000{i:05d}"),
+            real_phone_number_encrypted=encrypt_phone(f"98000{i:05d}"),
+            masked_id=f"PAG{1000 + i}",
+            whatsapp_name=f"Demo Lead {i:02d}",
+        )
+        mock_db_client.collection("customers").document(c.id).set(c.to_dict())
+        conv = Conversation(
+            id=f"conv_page_{i:02d}",
+            customer_id=c.id,
+            status="OPEN",
+            last_message_at=now - timedelta(minutes=i),
+        )
+        mock_db_client.collection("conversations").document(conv.id).set(conv.to_dict())
+
+    page1 = client.get('/api/conversations?search=Demo&limit=20')
+    assert page1.status_code == 200
+    assert len(page1.json["data"]) == 20
+    assert page1.json["has_more"] is True
+
+    last_id = page1.json["data"][-1]["id"]
+    page2 = client.get(f'/api/conversations?search=Demo&limit=20&cursor={last_id}')
+    assert page2.status_code == 200
+    assert len(page2.json["data"]) == 5
+    assert page2.json["has_more"] is False
+
+    ids_page1 = {c["id"] for c in page1.json["data"]}
+    ids_page2 = {c["id"] for c in page2.json["data"]}
+    assert ids_page1.isdisjoint(ids_page2)
+    assert len(ids_page1 | ids_page2) == 25
+
+    missing_cursor = client.get('/api/conversations?search=Demo&limit=20&cursor=nonexistent_conv')
+    assert missing_cursor.status_code == 200
+    assert missing_cursor.json["data"] == []
+    assert missing_cursor.json["has_more"] is False
+
+
+

@@ -93,3 +93,29 @@ def test_masked_id_is_not_deterministic(app):
     with app.app_context():
         ids = {generate_masked_id() for _ in range(20)}
         assert len(ids) == 20
+
+def test_masked_id_matches_aaa1234_format(app):
+    """Customer codes must follow the 3-uppercase-letters + 4-digits format (e.g. ABF3030)."""
+    import re
+    with app.app_context():
+        for _ in range(50):
+            code = generate_masked_id()
+            assert re.fullmatch(r"[A-Z]{3}[0-9]{4}", code), f"Unexpected code format: {code}"
+
+def test_generate_unique_masked_id_skips_collisions(app, mock_db_client, mocker):
+    """Uniqueness check must retry when Firestore already contains the candidate code."""
+    from app.core.security import generate_unique_masked_id
+    mock_db_client.collection("customers").document("cust-existing").set({"masked_id": "ABF3030"})
+    mocker.patch("app.core.security.generate_masked_id", side_effect=["ABF3030", "XYZ9012"])
+
+    code = generate_unique_masked_id(mock_db_client.collection("customers"))
+    assert code == "XYZ9012"
+
+def test_generate_unique_masked_id_raises_after_max_attempts(app, mock_db_client, mocker):
+    from app.core.security import generate_unique_masked_id
+    mock_db_client.collection("customers").document("cust-existing").set({"masked_id": "DUP0001"})
+    mocker.patch("app.core.security.generate_masked_id", return_value="DUP0001")
+
+    with pytest.raises(RuntimeError, match="unique masked_id"):
+        generate_unique_masked_id(mock_db_client.collection("customers"), max_attempts=3)
+

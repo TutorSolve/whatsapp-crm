@@ -6,7 +6,8 @@ from app.models.customer import Customer
 from app.models.conversation import Conversation
 from app.models.message import Message
 from app.core.config import WHATSAPP_ACCESS_TOKEN, WHATSAPP_PHONE_NUMBER_ID, WHATSAPP_BUSINESS_ACCOUNT_ID
-from app.core.security import encrypt_phone, decrypt_phone, hash_phone, generate_masked_id
+from app.core.security import encrypt_phone, decrypt_phone, hash_phone, generate_unique_masked_id
+from app.services.search_index import search_index
 from datetime import datetime, timezone, timedelta
 
 logger = logging.getLogger(__name__)
@@ -38,6 +39,71 @@ def _build_message_preview(text: str | None, message_type: str) -> str:
     if text:
         return text[:50]
     return MESSAGE_PREVIEW_LABELS.get(message_type, message_type.title())
+
+
+def _build_reply_preview(orig_msg: dict, customer_data: dict | None = None) -> dict:
+    """Build a PII-safe quoted reply preview for an inbound or outbound message."""
+    sender_type = orig_msg.get("sender_type") or "CUSTOMER"
+    if sender_type == "CUSTOMER":
+        sender_label = (
+            (customer_data or {}).get("whatsapp_name")
+            or (customer_data or {}).get("masked_id")
+            or "Customer"
+        )
+    elif sender_type == "SYSTEM":
+        sender_label = "System"
+    else:
+        sender_id = orig_msg.get("sender_id")
+        if sender_id == "system":
+            sender_label = "System"
+        else:
+            sender_label = "Agent"
+            if sender_id:
+                try:
+                    agent_doc = db.client.collection("users").document(sender_id).get()
+                    if agent_doc.exists:
+                        sender_label = (agent_doc.to_dict() or {}).get("full_name") or "Agent"
+                except Exception:
+                    logger.warning("Failed to resolve agent name for sender_id %s in reply preview", sender_id, exc_info=True)
+
+    msg_type = (orig_msg.get("message_type") or "TEXT").upper()
+    text_body = (orig_msg.get("text_body") or "").strip()
+    if text_body:
+        text_snippet = text_body[:120]
+    elif orig_msg.get("media_filename"):
+        text_snippet = f"{MESSAGE_PREVIEW_LABELS.get(msg_type, msg_type.title())}: {orig_msg['media_filename']}"[:120]
+    else:
+        text_snippet = MESSAGE_PREVIEW_LABELS.get(msg_type, msg_type.title())
+
+    return {
+        "sender_label": sender_label,
+        "message_type": msg_type,
+        "text_snippet": text_snippet,
+    }
+
+
+def _resolve_outbound_reply_target(
+    conversation_id: str,
+    reply_to_message_id: str | None,
+    customer_data: dict | None = None,
+) -> tuple[dict | None, str | None, str | None]:
+    """Validate an outbound reply target and return (reply_to_preview, target_wamid, error)."""
+    if not reply_to_message_id:
+        return None, None, None
+
+    target_doc = db.client.collection("messages").document(reply_to_message_id).get()
+    if not target_doc.exists:
+        return None, None, "Quoted message not found in this conversation"
+
+    target_msg = target_doc.to_dict() or {}
+    if target_msg.get("conversation_id") != conversation_id:
+        return None, None, "Quoted message not found in this conversation"
+
+    if target_msg.get("sender_type") == "INTERNAL_NOTE":
+        return None, None, "Cannot reply to an internal note on WhatsApp"
+
+    preview = _build_reply_preview(target_msg, customer_data)
+    return preview, target_msg.get("meta_message_id"), None
 
 SUPPORTED_MEDIA_MIME_TYPES = {
     # Documents & Office (Whitelisted by Meta WhatsApp Cloud API)
@@ -310,7 +376,7 @@ class WhatsAppService:
     def process_incoming_message(
         phone: str, name: str, text: str | None, meta_message_id: str | None = None,
         media_id: str | None = None, mime_type: str | None = None, msg_type: str = 'text',
-        filename: str | None = None
+        filename: str | None = None, reply_to_meta_message_id: str | None = None
     ) -> None:
         if not phone or not isinstance(phone, str) or not phone.strip():
             raise ValueError("Phone number is required")
@@ -349,14 +415,19 @@ class WhatsAppService:
             # happen before any write, so nothing below this block may write. ---
             customer_snapshot = next(transaction.get(customer_ref))
             customer_exists = customer_snapshot.exists
+            existing_cust_data = customer_snapshot.to_dict() if customer_exists else {}
 
-            if customer_exists and customer_snapshot.to_dict().get("is_blocked"):
-                return None, False
+            if customer_exists and existing_cust_data.get("is_blocked"):
+                return None, False, None, None
 
             query = convs_ref.where("customer_id", "==", phone_hash_val).limit(1)
             results = list(query.stream(transaction=transaction))
             if results and results[0].to_dict().get("status") == "BLOCKED":
-                return None, False
+                return None, False, None, None
+
+            new_masked_id = None
+            if not customer_exists:
+                new_masked_id = generate_unique_masked_id(customers_ref, transaction=transaction)
 
             active_agents = []
             all_open_convs = []
@@ -408,13 +479,24 @@ class WhatsAppService:
 
             # --- Writes last. ---
             if not customer_exists:
+                resolved_masked_id = new_masked_id
+                resolved_name = name
                 transaction.set(customer_ref, Customer(
                     id=phone_hash_val,
                     phone_hash=phone_hash_val,
                     real_phone_number_encrypted=encrypt_phone(phone),
                     whatsapp_name=name,
-                    masked_id=generate_masked_id(),
+                    masked_id=resolved_masked_id,
                 ).to_dict())
+            else:
+                resolved_masked_id = existing_cust_data.get("masked_id")
+                resolved_name = existing_cust_data.get("whatsapp_name")
+                if name and name != "Customer" and name != resolved_name:
+                    resolved_name = name
+                    transaction.update(customer_ref, {
+                        "whatsapp_name": name,
+                        "updated_at": datetime.now(timezone.utc),
+                    })
 
             if not results:
                 assigned_agent_id = None
@@ -434,13 +516,49 @@ class WhatsAppService:
             elif needs_reopen:
                 transaction.update(convs_ref.document(conv_id), {"status": "OPEN"})
 
-            return conv_id, is_new_window
+            return conv_id, is_new_window, resolved_masked_id, resolved_name
 
         transaction = db.client.transaction()
-        conversation_id, is_new_window = get_or_create_customer_and_conversation(transaction)
+        conversation_id, is_new_window, resolved_masked_id, resolved_name = get_or_create_customer_and_conversation(transaction)
         if not conversation_id:
             logger.info("Dropping incoming message from blocked customer %s", phone_hash_val)
             return
+
+        search_index.upsert(phone_hash_val, resolved_masked_id, resolved_name)
+
+        reply_to_message_id = None
+        reply_to_preview = None
+        if reply_to_meta_message_id:
+            try:
+                matched = list(
+                    messages_ref
+                    .where("meta_message_id", "==", reply_to_meta_message_id)
+                    .limit(1)
+                    .stream()
+                )
+                if matched and (matched[0].to_dict() or {}).get("conversation_id") == conversation_id:
+                    orig_doc = matched[0]
+                    reply_to_message_id = orig_doc.id
+                    reply_to_preview = _build_reply_preview(
+                        orig_doc.to_dict() or {},
+                        {"whatsapp_name": resolved_name, "masked_id": resolved_masked_id},
+                    )
+                else:
+                    reply_to_preview = {
+                        "sender_label": "Message",
+                        "message_type": "TEXT",
+                        "text_snippet": "Original message unavailable",
+                    }
+            except Exception:
+                # Best-effort quote resolution: never drop an inbound customer message
+                # after processed_webhooks has already locked its meta_message_id.
+                logger.exception("Failed to resolve inbound reply context %s", reply_to_meta_message_id)
+                reply_to_message_id = None
+                reply_to_preview = {
+                    "sender_label": "Message",
+                    "message_type": "TEXT",
+                    "text_snippet": "Original message unavailable",
+                }
 
         now = datetime.now(timezone.utc)
         expires_at = now + timedelta(hours=24)
@@ -456,6 +574,8 @@ class WhatsAppService:
             media_url=media_url,
             media_mime_type=mime_type,
             media_filename=filename,
+            reply_to_message_id=reply_to_message_id,
+            reply_to_preview=reply_to_preview,
             direction="INBOUND",
             delivery_status="DELIVERED"
         )
@@ -484,6 +604,8 @@ class WhatsAppService:
                 'media_url': media_url,
                 'media_mime_type': mime_type,
                 'media_filename': filename,
+                'reply_to_message_id': reply_to_message_id,
+                'reply_to_preview': reply_to_preview,
                 'direction': 'INBOUND',
                 'sender_type': 'CUSTOMER',
                 'message_type': message_type,
@@ -523,7 +645,7 @@ class WhatsAppService:
                     WhatsAppService.send_message(conversation_id, out_of_office, sender_id="system")
 
     @staticmethod
-    def send_message(conversation_id: str, text: str, sender_id: str | None = None) -> tuple[bool, str | None]:
+    def send_message(conversation_id: str, text: str, sender_id: str | None = None, reply_to_message_id: str | None = None) -> tuple[bool, str | None]:
         convs_ref = db.client.collection("conversations")
         conv_doc = convs_ref.document(conversation_id).get()
 
@@ -544,8 +666,14 @@ class WhatsAppService:
         if cust_data.get("is_blocked"):
             return False, "Cannot send message: customer is blocked. Please unblock first."
 
+        reply_to_preview, target_wamid, reply_err = _resolve_outbound_reply_target(
+            conversation_id, reply_to_message_id, cust_data
+        )
+        if reply_err:
+            return False, reply_err
+
         try:
-            to_phone = decrypt_phone(cust_doc.to_dict().get("real_phone_number_encrypted"))
+            to_phone = decrypt_phone(cust_data.get("real_phone_number_encrypted"))
         except ValueError as e:
             return False, str(e)
 
@@ -560,6 +688,8 @@ class WhatsAppService:
             "type": "text",
             "text": {"body": text}
         }
+        if target_wamid:
+            payload["context"] = {"message_id": target_wamid}
         if WHATSAPP_BUSINESS_ACCOUNT_ID and WHATSAPP_BUSINESS_ACCOUNT_ID != "dummy_waba_id":
             payload["messaging_account_id"] = WHATSAPP_BUSINESS_ACCOUNT_ID
 
@@ -573,6 +703,8 @@ class WhatsAppService:
                 sender_id=sender_id,
                 message_type="TEXT",
                 text_body=text,
+                reply_to_message_id=reply_to_message_id if reply_to_preview else None,
+                reply_to_preview=reply_to_preview,
                 direction="OUTBOUND",
                 delivery_status="SENT"
             )
@@ -595,6 +727,8 @@ class WhatsAppService:
                 'message': {
                     'id': outbound_msg.id,
                     'text_body': text,
+                    'reply_to_message_id': outbound_msg.reply_to_message_id,
+                    'reply_to_preview': reply_to_preview,
                     'direction': 'OUTBOUND',
                     'sender_type': 'AGENT',
                     'delivery_status': 'SENT',
@@ -613,7 +747,10 @@ class WhatsAppService:
             return False, f"Failed to send message: {err_msg}"
 
     @staticmethod
-    def send_media_message(conversation_id: str, file_bytes: bytes, mime_type: str, filename: str, text: str, sender_id: str | None = None) -> tuple[bool, str | None]:
+    def send_media_message(
+        conversation_id: str, file_bytes: bytes, mime_type: str, filename: str, text: str,
+        sender_id: str | None = None, reply_to_message_id: str | None = None
+    ) -> tuple[bool, str | None]:
         convs_ref = db.client.collection("conversations")
         conv_doc = convs_ref.document(conversation_id).get()
 
@@ -633,8 +770,14 @@ class WhatsAppService:
         if cust_data.get("is_blocked"):
             return False, "Cannot send message: customer is blocked. Please unblock first."
 
+        reply_to_preview, target_wamid, reply_err = _resolve_outbound_reply_target(
+            conversation_id, reply_to_message_id, cust_data
+        )
+        if reply_err:
+            return False, reply_err
+
         try:
-            to_phone = decrypt_phone(cust_doc.to_dict().get("real_phone_number_encrypted"))
+            to_phone = decrypt_phone(cust_data.get("real_phone_number_encrypted"))
         except ValueError as e:
             return False, str(e)
 
@@ -689,6 +832,8 @@ class WhatsAppService:
             "type": msg_type,
             msg_type: media_payload
         }
+        if target_wamid:
+            payload["context"] = {"message_id": target_wamid}
         if WHATSAPP_BUSINESS_ACCOUNT_ID and WHATSAPP_BUSINESS_ACCOUNT_ID != "dummy_waba_id":
             payload["messaging_account_id"] = WHATSAPP_BUSINESS_ACCOUNT_ID
 
@@ -706,6 +851,8 @@ class WhatsAppService:
                 media_url=media_url,
                 media_mime_type=canonical_mime,
                 media_filename=filename,
+                reply_to_message_id=reply_to_message_id if reply_to_preview else None,
+                reply_to_preview=reply_to_preview,
                 direction="OUTBOUND",
                 delivery_status="SENT"
             )
@@ -731,6 +878,8 @@ class WhatsAppService:
                     'media_url': media_url,
                     'media_mime_type': canonical_mime,
                     'media_filename': filename,
+                    'reply_to_message_id': outbound_msg.reply_to_message_id,
+                    'reply_to_preview': reply_to_preview,
                     'direction': 'OUTBOUND',
                     'sender_type': 'AGENT',
                     'message_type': msg_type.upper(),

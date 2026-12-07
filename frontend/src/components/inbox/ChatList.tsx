@@ -12,14 +12,28 @@ interface ChatListProps {
   isFetchingMore?: boolean;
   hasMore?: boolean;
   fetchNextPage?: () => Promise<void>;
+  onSearchChange?: (query: string) => void;
 }
 
-export default function ChatList({ conversations, selectedId, onSelect, isSocketConnected, isLoading, isFetchingMore, hasMore, fetchNextPage }: ChatListProps) {
+export default function ChatList({ conversations, selectedId, onSelect, isSocketConnected, isLoading, isFetchingMore, hasMore, fetchNextPage, onSearchChange }: ChatListProps) {
   const [searchQuery, setSearchQuery] = useState('');
   const [showUnreadOnly, setShowUnreadOnly] = useState(false);
   const [activeTagFilter, setActiveTagFilter] = useState<string | null>(null);
   const [assignmentFilter, setAssignmentFilter] = useState<'all' | 'mine' | 'unassigned'>('all');
   const { user } = useAuth();
+  const hasMountedSearchRef = useRef(false);
+
+  useEffect(() => {
+    if (!hasMountedSearchRef.current) {
+      hasMountedSearchRef.current = true;
+      return;
+    }
+    if (!onSearchChange) return;
+    const timer = setTimeout(() => {
+      onSearchChange(searchQuery.trim());
+    }, 300);
+    return () => clearTimeout(timer);
+  }, [searchQuery, onSearchChange]);
 
   const observerTarget = useRef<HTMLDivElement>(null);
 
@@ -63,8 +77,12 @@ export default function ChatList({ conversations, selectedId, onSelect, isSocket
   };
 
   const filteredConversations = conversations.filter((conv) => {
-    const matchesSearch = (conv.whatsapp_name || '').toLowerCase().includes(searchQuery.toLowerCase()) ||
-      (conv.masked_id || '').toLowerCase().includes(searchQuery.toLowerCase());
+    // When server search is active via onSearchChange, trust the backend's
+    // ranked & fuzzy matches (e.g. "Rhaul" -> "Rahul") instead of dropping them locally.
+    const matchesSearch = onSearchChange
+      ? true
+      : (conv.whatsapp_name || '').toLowerCase().includes(searchQuery.toLowerCase()) ||
+        (conv.masked_id || '').toLowerCase().includes(searchQuery.toLowerCase());
     const matchesUnread = showUnreadOnly ? (conv.unread_count > 0) : true;
     const matchesTag = activeTagFilter ? (conv.tags || []).includes(activeTagFilter) : true;
 
@@ -195,6 +213,11 @@ export default function ChatList({ conversations, selectedId, onSelect, isSocket
                   <div className="flex justify-between items-center mb-1">
                     <span className="font-bold truncate text-[var(--color-text-primary)] flex items-center gap-1.5 min-w-0">
                       <span className="truncate">{conv.whatsapp_name || conv.masked_id}</span>
+                      {conv.whatsapp_name && conv.masked_id && (
+                        <span className="shrink-0 font-mono text-[10px] font-semibold px-1.5 py-0.5 rounded bg-slate-100 text-slate-600 border border-slate-200">
+                          {conv.masked_id}
+                        </span>
+                      )}
                       {conv.status === 'BLOCKED' && (
                         <span className="shrink-0 text-[9px] font-extrabold uppercase px-1.5 py-0.5 rounded bg-red-100 text-red-700 border border-red-200">
                           Blocked

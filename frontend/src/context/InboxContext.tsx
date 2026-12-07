@@ -27,6 +27,8 @@ interface InboxContextType {
   fetchNextPage: () => Promise<void>;
   activeConversationId: string | null;
   setActiveConversationId: (id: string | null) => void;
+  searchQuery: string;
+  setSearchQuery: (query: string) => void;
 }
 
 const InboxContext = createContext<InboxContextType | undefined>(undefined);
@@ -42,7 +44,16 @@ export function InboxProvider({ children }: { children: React.ReactNode }) {
   const [isFetchingMore, setIsFetchingMore] = useState(false);
   const [hasMore, setHasMore] = useState(false);
   const [totalUnreadCount, setTotalUnreadCount] = useState(0);
+  const [searchQuery, setSearchQueryState] = useState('');
+  const searchQueryRef = useRef('');
+  const conversationsRef = useRef<Conversation[]>([]);
+  const nextCursorRef = useRef<string | null>(null);
   const isFetchingRef = useRef(false);
+  const fetchSeqRef = useRef(0);
+
+  useEffect(() => {
+    conversationsRef.current = conversations;
+  }, [conversations]);
 
   useEffect(() => {
     activeConversationIdRef.current = activeConversationId;
@@ -50,20 +61,30 @@ export function InboxProvider({ children }: { children: React.ReactNode }) {
 
   const { on, off, isConnected } = useSocket();
 
-  const fetchConversations = useCallback(async (reset = true, cursor?: string) => {
-    if (isFetchingRef.current) return;
+  const fetchConversations = useCallback(async (reset = true, cursor?: string, searchOverride?: string) => {
+    const effectiveSearch = (searchOverride !== undefined ? searchOverride : searchQueryRef.current).trim();
+    if (!reset && isFetchingRef.current) return;
     isFetchingRef.current = true;
+    const reqSeq = ++fetchSeqRef.current;
     
-    if (reset) setIsLoading(true);
-    else setIsFetchingMore(true);
+    if (reset) {
+      nextCursorRef.current = null;
+      setIsLoading(true);
+    } else {
+      setIsFetchingMore(true);
+    }
 
     try {
       let url = `${API_URL}/api/conversations?limit=20`;
+      if (effectiveSearch) {
+        url += `&search=${encodeURIComponent(effectiveSearch)}`;
+      }
       if (!reset && cursor) {
-        url += `&cursor=${cursor}`;
+        url += `&cursor=${encodeURIComponent(cursor)}`;
       }
 
       const res = await fetch(url, { credentials: 'include' });
+      if (reqSeq !== fetchSeqRef.current) return;
       if (res.ok) {
         const body = await res.json();
         
@@ -72,34 +93,45 @@ export function InboxProvider({ children }: { children: React.ReactNode }) {
           if (body.total_unread !== undefined) {
             setTotalUnreadCount(body.total_unread);
           }
+          nextCursorRef.current = body.data.length > 0 ? body.data[body.data.length - 1].id : null;
         } else {
           setConversations(prev => {
             const newConvs = body.data.filter((newC: Conversation) => !prev.find(p => p.id === newC.id));
             return [...prev, ...newConvs];
           });
+          if (body.data.length > 0) {
+            nextCursorRef.current = body.data[body.data.length - 1].id;
+          }
         }
-        setHasMore(body.has_more);
+        setHasMore(Boolean(body.has_more));
         setLoadError('');
       } else {
         setLoadError('Failed to load conversations.');
       }
     } catch (err) {
+      if (reqSeq !== fetchSeqRef.current) return;
       console.error('Failed to load conversations', err);
       setLoadError('Failed to load conversations.');
     } finally {
-      setIsLoading(false);
-      setIsFetchingMore(false);
-      isFetchingRef.current = false;
+      if (reqSeq === fetchSeqRef.current) {
+        setIsLoading(false);
+        setIsFetchingMore(false);
+        isFetchingRef.current = false;
+      }
     }
   }, []);
 
+  const setSearchQuery = useCallback((query: string) => {
+    searchQueryRef.current = query;
+    setSearchQueryState(query);
+    fetchConversations(true, undefined, query);
+  }, [fetchConversations]);
+
   const fetchNextPage = useCallback(async () => {
-    setConversations(prev => {
-      if (prev.length > 0 && hasMore) {
-        fetchConversations(false, prev[prev.length - 1].id);
-      }
-      return prev;
-    });
+    const cursor = nextCursorRef.current;
+    if (cursor && hasMore) {
+      await fetchConversations(false, cursor);
+    }
   }, [fetchConversations, hasMore]);
 
   useEffect(() => {
@@ -131,33 +163,38 @@ export function InboxProvider({ children }: { children: React.ReactNode }) {
         notificationSound.play({ isSameConversation: isSame });
       }
 
-      setConversations((prev: Conversation[]) => {
-        const convExists = prev.find((c) => c.id === conversation_id);
-        if (convExists) {
-          // If the message is from the customer, increment unread. 
-          // If from an agent, keep unread as is (since agents don't increment unread for themselves).
-          const isCustomer = message.sender_type === 'CUSTOMER';
-          
-          if (isCustomer && (convExists.unread_count || 0) === 0) {
-            setTotalUnreadCount(prev => prev + 1);
-          }
+      const existingConv = conversationsRef.current.find((c) => c.id === conversation_id);
+      if (existingConv) {
+        // If the message is from the customer, increment unread.
+        // If from an agent, keep unread as is (since agents don't increment unread for themselves).
+        const isCustomer = message.sender_type === 'CUSTOMER';
 
-          return prev.map((c) =>
+        if (isCustomer && (existingConv.unread_count || 0) === 0) {
+          setTotalUnreadCount((prev) => prev + 1);
+        }
+
+        setConversations((prev: Conversation[]) => {
+          const updated = prev.map((c) =>
             c.id === conversation_id
-              ? { 
-                  ...c, 
-                  last_message_preview: message.preview || (message.text_body ?? '').substring(0, 50), 
-                  unread_count: isCustomer ? (c.unread_count || 0) + 1 : c.unread_count, 
-                  last_message_at: message.timestamp 
+              ? {
+                  ...c,
+                  last_message_preview: message.preview || (message.text_body ?? '').substring(0, 50),
+                  unread_count: isCustomer ? (c.unread_count || 0) + 1 : c.unread_count,
+                  last_message_at: message.timestamp,
                 }
               : c
-          ).sort((a, b) => new Date(b.last_message_at ?? 0).getTime() - new Date(a.last_message_at ?? 0).getTime());
-        } else {
-          // New conversation created, fetch all
-          fetchConversations();
-          return prev;
-        }
-      });
+          );
+          // Preserve server relevance order when search is active; recency-sort only in normal inbox mode.
+          if (searchQueryRef.current.trim()) {
+            return updated;
+          }
+          return updated.sort((a, b) => new Date(b.last_message_at ?? 0).getTime() - new Date(a.last_message_at ?? 0).getTime());
+        });
+      } else {
+        // New conversation created: fetch outside state updater so React StrictMode/Compiler
+        // never triggers side-effects inside a reducer.
+        fetchConversations();
+      }
     };
 
     const onConversationUpdated = (payload: { conversation_id: string, whatsapp_window_expires_at?: string, status?: Conversation['status'], is_blocked?: boolean }) => {
@@ -199,9 +236,9 @@ export function InboxProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   return (
-    <InboxContext.Provider value={{ 
-      conversations, 
-      setConversations, 
+    <InboxContext.Provider value={{
+      conversations,
+      setConversations,
       loadError,
       newMessage,
       messageStatusUpdate,
@@ -213,7 +250,9 @@ export function InboxProvider({ children }: { children: React.ReactNode }) {
       hasMore,
       fetchNextPage,
       activeConversationId,
-      setActiveConversationId
+      setActiveConversationId,
+      searchQuery,
+      setSearchQuery,
     }}>
       {children}
     </InboxContext.Provider>

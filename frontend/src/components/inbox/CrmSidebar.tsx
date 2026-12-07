@@ -302,7 +302,7 @@ export default function CrmSidebar({ conversation, currentUser, onAddNote, onSta
           <div className="text-center">
             <p className="text-lg font-bold text-[var(--color-text-primary)]">{conversation.whatsapp_name || "Unknown Customer"}</p>
             <div className="flex items-center justify-center gap-2 mt-2">
-              <p className="text-xs font-mono text-[var(--color-text-secondary)] bg-[var(--color-bg-base)] px-2 py-1 rounded-md shadow-sm">
+              <p className="text-xs font-mono font-semibold text-slate-700 bg-slate-100 border border-slate-200 px-2.5 py-1 rounded-md shadow-sm">
                 {revealedNumber ? revealedNumber : conversation.masked_id}
               </p>
               <button

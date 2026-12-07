@@ -1,5 +1,5 @@
 import React, { useEffect, useState, useRef } from 'react';
-import { MessageSquare, Send, AlertCircle, ChevronLeft, Paperclip, X, Zap, CheckCheck, FileText, Ban, Download, ExternalLink } from 'lucide-react';
+import { MessageSquare, Send, AlertCircle, ChevronLeft, Paperclip, X, Zap, CheckCheck, FileText, Ban, Download, ExternalLink, Reply } from 'lucide-react';
 import { API_URL } from '@/lib/config';
 import Linkify from '@/components/ui/Linkify';
 import MessageStatusTicks from '@/components/inbox/MessageStatusTicks';
@@ -105,7 +105,7 @@ function getFileBadgeInfo(fileName?: string | null, mimeType?: string | null) {
 }
 
 export default function MessageThread({ conversationId, conversation, newMessage, messageStatusUpdate, onBack, isNoteMode: controlledNoteMode, onNoteModeChange }: MessageThreadProps) {
-  const { markAsRead } = useInbox();
+  const { markAsRead, isConnected } = useInbox();
   const [messages, setMessages] = useState<Message[]>([]);
   const [inputText, setInputText] = useState('');
   const [isSending, setIsSending] = useState(false);
@@ -129,6 +129,51 @@ export default function MessageThread({ conversationId, conversation, newMessage
   const [selectedTemplate, setSelectedTemplate] = useState('');
   const [templateParameters, setTemplateParameters] = useState<string[]>([]);
   const [maximizedImage, setMaximizedImage] = useState<string | null>(null);
+  const [replyingTo, setReplyingTo] = useState<Message | null>(null);
+  const [highlightedMessageId, setHighlightedMessageId] = useState<string | null>(null);
+  const messageRefs = useRef<Record<string, HTMLDivElement | null>>({});
+
+  const getReplySenderLabel = (msg: Message) => {
+    if (msg.sender_type === 'CUSTOMER') {
+      return conversation?.whatsapp_name || conversation?.masked_id || 'Customer';
+    }
+    if (msg.sender_type === 'SYSTEM') return 'System';
+    return msg.sender_name || 'Agent';
+  };
+
+  const getReplySnippet = (msg: Message) => {
+    const body = (msg.text_body || '').trim();
+    if (body) return body;
+    if (msg.media_filename) return msg.media_filename;
+    return msg.message_type || 'Message';
+  };
+
+  const scrollToMessage = (targetId?: string | null) => {
+    if (!targetId) return;
+    const el = messageRefs.current[targetId];
+    if (!el) return;
+    el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    setHighlightedMessageId(targetId);
+    setTimeout(() => {
+      setHighlightedMessageId((curr) => (curr === targetId ? null : curr));
+    }, 1600);
+  };
+
+  const renderReplyButton = (msg: Message) => (
+    <button
+      type="button"
+      onClick={() => {
+        if (isNoteMode) setIsNoteMode(false);
+        setIsTemplateMode(false);
+        setReplyingTo(msg);
+      }}
+      className="opacity-0 group-hover:opacity-100 focus:opacity-100 p-1.5 rounded-full text-[var(--color-text-muted)] hover:text-[var(--color-brand-primary)] hover:bg-emerald-50 transition-all shrink-0"
+      title="Reply"
+      aria-label="Reply to message"
+    >
+      <Reply size={15} />
+    </button>
+  );
 
   useEffect(() => {
     const template = templates.find(t => t.template_name === selectedTemplate);
@@ -226,6 +271,40 @@ export default function MessageThread({ conversationId, conversation, newMessage
     fetchMessages();
   }, [conversationId]);
 
+  // Refetch active thread messages if the socket reconnects after a drop,
+  // since events emitted while disconnected are not replayed by the server.
+  const hasConnectedOnceRef = useRef(Boolean(isConnected));
+  const needsThreadResyncRef = useRef(false);
+  useEffect(() => {
+    if (isConnected === undefined) return;
+    if (!isConnected) {
+      if (hasConnectedOnceRef.current) {
+        needsThreadResyncRef.current = true;
+      }
+      return;
+    }
+    if (!hasConnectedOnceRef.current) {
+      hasConnectedOnceRef.current = true;
+      return;
+    }
+    if (!needsThreadResyncRef.current || !conversationId) return;
+    needsThreadResyncRef.current = false;
+
+    let cancelled = false;
+    fetch(`${API_URL}/api/conversations/${conversationId}/messages`, { credentials: 'include' })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((body) => {
+        if (!cancelled && body?.data) {
+          setMessages(body.data);
+        }
+      })
+      .catch((err) => console.error('Failed to resync messages on reconnect', err));
+
+    return () => {
+      cancelled = true;
+    };
+  }, [isConnected, conversationId]);
+
   // Reset per-conversation UI state during render (guarded by the
   // lastConversationId comparison) rather than in an effect, since this is
   // reacting to a prop change, not synchronizing with an external system.
@@ -235,6 +314,7 @@ export default function MessageThread({ conversationId, conversation, newMessage
     setSendError('');
     setAttachment(null);
     setAttachmentError('');
+    setReplyingTo(null);
   }
 
   // Handle incoming real-time messages. Applied during render (guarded by the
@@ -367,9 +447,15 @@ export default function MessageThread({ conversationId, conversation, newMessage
       const formData = new FormData();
       formData.append('file', attachment);
       formData.append('text', inputText);
+      if (replyingTo) {
+        formData.append('reply_to_message_id', replyingTo.id);
+      }
       bodyPayload = formData;
     } else {
-      bodyPayload = JSON.stringify({ text: inputText });
+      bodyPayload = JSON.stringify({
+        text: inputText,
+        ...(!isNoteMode && replyingTo ? { reply_to_message_id: replyingTo.id } : {}),
+      });
     }
 
     try {
@@ -389,6 +475,7 @@ export default function MessageThread({ conversationId, conversation, newMessage
         setMessages(prev => prev.find(m => m.id === body.data.id) ? prev : [...prev, body.data]);
         setInputText('');
         setAttachment(null);
+        setReplyingTo(null);
         if (isNoteMode) setIsNoteMode(false);
       } else {
         const body = await res.json().catch(() => null);
@@ -464,7 +551,20 @@ export default function MessageThread({ conversationId, conversation, newMessage
             <ChevronLeft size={20} />
           </button>
         )}
-        <h3 className="font-semibold text-[var(--color-text-primary)] text-lg">Message History</h3>
+        {conversation ? (
+          <div className="flex items-center gap-2 min-w-0">
+            <h3 className="font-semibold text-[var(--color-text-primary)] text-lg truncate">
+              {conversation.whatsapp_name || conversation.masked_id}
+            </h3>
+            {conversation.whatsapp_name && conversation.masked_id && (
+              <span className="shrink-0 font-mono text-xs font-semibold px-2 py-0.5 rounded-md bg-slate-100 text-slate-700 border border-slate-200">
+                {conversation.masked_id}
+              </span>
+            )}
+          </div>
+        ) : (
+          <h3 className="font-semibold text-[var(--color-text-primary)] text-lg">Message History</h3>
+        )}
         <div className="mr-auto flex items-center gap-2">
           {timeRemainingLabel && (
             <span
@@ -532,10 +632,37 @@ export default function MessageThread({ conversationId, conversation, newMessage
                         </span>
                       </div>
                     )}
-                    <div className={`flex ${isNote ? 'justify-center' : isAgentOrSystem ? 'justify-end' : 'justify-start'}`}>
-                      <div className={`max-w-[70%] rounded-xl px-4 py-3 shadow-sm ${isNote ? 'bg-yellow-100 border border-yellow-200 text-yellow-900' :
+                    <div
+                      ref={(el) => {
+                        messageRefs.current[msg.id] = el;
+                      }}
+                      className={`group flex items-center gap-1.5 ${isNote ? 'justify-center' : isAgentOrSystem ? 'justify-end' : 'justify-start'}`}
+                    >
+                      {!isNote && isAgentOrSystem && conversation?.status !== 'BLOCKED' && renderReplyButton(msg)}
+                      <div className={`max-w-[70%] rounded-xl px-4 py-3 shadow-sm transition-all ${
+                        highlightedMessageId === msg.id ? 'ring-2 ring-amber-400 ring-offset-2' : ''
+                      } ${isNote ? 'bg-yellow-100 border border-yellow-200 text-yellow-900' :
                         isAgentOrSystem ? 'bg-[var(--color-brand-primary)] text-white rounded-br-none' : 'bg-[var(--color-bg-surface)] border border-[var(--color-border-subtle)] text-[var(--color-text-primary)] rounded-bl-none'
                         }`}>
+                        {msg.reply_to_preview && (
+                          <button
+                            type="button"
+                            onClick={() => scrollToMessage(msg.reply_to_message_id)}
+                            aria-label="Jump to quoted message"
+                            className={`w-full text-left mb-2 px-2.5 py-1.5 rounded-lg border-l-4 transition-colors ${
+                              isAgentOrSystem
+                                ? 'bg-black/15 border-emerald-200 text-white hover:bg-black/25'
+                                : 'bg-slate-100 border-[var(--color-brand-primary)] text-slate-800 hover:bg-slate-200/70'
+                            } ${msg.reply_to_message_id ? 'cursor-pointer' : 'cursor-default'}`}
+                          >
+                            <div className={`text-[11px] font-bold truncate ${isAgentOrSystem ? 'text-emerald-100' : 'text-[var(--color-brand-hover)]'}`}>
+                              {msg.reply_to_preview.sender_label}
+                            </div>
+                            <div className={`text-xs truncate ${isAgentOrSystem ? 'text-white/90' : 'text-[var(--color-text-secondary)]'}`}>
+                              {msg.reply_to_preview.text_snippet}
+                            </div>
+                          </button>
+                        )}
                         {isSystem && (
                           <div className="flex items-center gap-1 text-[10px] uppercase font-bold text-emerald-200 mb-1 bg-black/10 w-fit px-2 py-0.5 rounded-full">
                             <span>🤖 System Auto-Reply</span>
@@ -640,6 +767,7 @@ export default function MessageThread({ conversationId, conversation, newMessage
                           )}
                         </div>
                       </div>
+                      {!isNote && !isAgentOrSystem && conversation?.status !== 'BLOCKED' && renderReplyButton(msg)}
                     </div>
                   </React.Fragment>
                 );
@@ -669,6 +797,27 @@ export default function MessageThread({ conversationId, conversation, newMessage
           <div className="mb-2 flex items-center gap-2 text-xs text-[var(--color-status-error)] bg-red-50 border border-red-200 rounded-lg px-3 py-2">
             <AlertCircle size={14} className="flex-shrink-0" />
             {attachmentError}
+          </div>
+        )}
+
+        {replyingTo && !isNoteMode && !isWindowClosed && !isTemplateMode && (
+          <div className="mb-2 p-2.5 bg-emerald-50/80 border border-emerald-200 border-l-4 border-l-[var(--color-brand-primary)] rounded-lg flex items-center justify-between gap-2 shadow-sm">
+            <div className="min-w-0">
+              <div className="text-xs font-bold text-[var(--color-brand-hover)] truncate">
+                Replying to {getReplySenderLabel(replyingTo)}
+              </div>
+              <div className="text-xs text-[var(--color-text-secondary)] truncate">
+                {getReplySnippet(replyingTo)}
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => setReplyingTo(null)}
+              aria-label="Cancel reply"
+              className="p-1 text-emerald-600 hover:text-emerald-800 hover:bg-emerald-100 rounded-full transition-colors shrink-0"
+            >
+              <X size={16} />
+            </button>
           </div>
         )}
 

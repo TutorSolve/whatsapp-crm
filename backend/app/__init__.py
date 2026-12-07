@@ -49,6 +49,13 @@ def create_app(test_config=None):
 
     db.init_app(app)
 
+    if db.client and not app.config.get("TESTING"):
+        from app.services.search_index import search_index
+        try:
+            search_index.load_from_db(db.client)
+        except Exception:
+            app.logger.exception("Failed to warm customer search index at startup")
+
     # Initialize SocketIO
     from app.core.socket_events import socketio
     socketio.init_app(app)
