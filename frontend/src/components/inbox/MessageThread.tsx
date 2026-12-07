@@ -167,7 +167,7 @@ export default function MessageThread({ conversationId, conversation, newMessage
         setIsTemplateMode(false);
         setReplyingTo(msg);
       }}
-      className="opacity-0 group-hover:opacity-100 focus:opacity-100 p-1.5 rounded-full text-[var(--color-text-muted)] hover:text-[var(--color-brand-primary)] hover:bg-emerald-50 transition-all shrink-0"
+      className="opacity-70 lg:opacity-0 lg:group-hover:opacity-100 focus:opacity-100 p-1.5 rounded-full text-[var(--color-text-muted)] hover:text-[var(--color-brand-primary)] hover:bg-emerald-50 transition-all shrink-0"
       title="Reply"
       aria-label="Reply to message"
     >
