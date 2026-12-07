@@ -14,6 +14,12 @@ export interface Conversation {
   is_blocked?: boolean;
 }
 
+export interface ReplyToPreview {
+  sender_label: string;
+  message_type: string;
+  text_snippet: string;
+}
+
 export interface Message {
   id: string;
   direction: 'INBOUND' | 'OUTBOUND' | null;
@@ -23,6 +29,8 @@ export interface Message {
   media_url?: string | null;
   media_mime_type?: string | null;
   media_filename?: string | null;
+  reply_to_message_id?: string | null;
+  reply_to_preview?: ReplyToPreview | null;
   delivery_status: string;
   timestamp: string;
   sender_name?: string | null;

@@ -2,32 +2,85 @@ from flask import Blueprint, jsonify, g, request
 from app.core.auth_middleware import require_role
 from app.db.firebase import db
 from google.cloud.firestore_v1 import Query
+from app.services.search_index import search_index
 from app.services.whatsapp_service import WhatsAppService, ConversationNotFoundError, CustomerNotFoundError
 
 bp = Blueprint('conversations', __name__, url_prefix='/api/conversations')
 
 VALID_CONVERSATION_STATUSES = {"OPEN", "PENDING", "RESOLVED", "BLOCKED"}
 
+
+def _sort_ts_value(dt) -> float:
+    if dt is None:
+        return 0.0
+    if hasattr(dt, "timestamp"):
+        return dt.timestamp()
+    return 0.0
+
+
+def _count_unread_conversations(convs_ref) -> int:
+    try:
+        return convs_ref.where("unread_count", ">", 0).count().get()[0][0].value
+    except Exception:
+        return 0
+
+
 @bp.route('', methods=['GET'])
 @require_role('ADMIN', 'MANAGER', 'AGENT')
 def get_conversations():
     limit = int(request.args.get('limit', 20))
     cursor_id = request.args.get('cursor', None)
+    search_query = (request.args.get('search') or '').strip()
 
     convs_ref = db.client.collection("conversations")
-    query = convs_ref.order_by("last_message_at", direction=Query.DESCENDING).limit(limit)
 
-    if cursor_id:
-        cursor_doc = convs_ref.document(cursor_id).get()
-        if cursor_doc.exists:
-            query = query.start_after(cursor_doc)
+    if search_query:
+        search_index.ensure_loaded(db.client)
+        ranked_customer_ids = search_index.search(search_query)
+        if not ranked_customer_ids:
+            return jsonify({
+                "status": "success",
+                "data": [],
+                "has_more": False,
+                "total_unread": _count_unread_conversations(convs_ref)
+            }), 200
 
-    docs = list(query.stream())
-    
-    # Check if there are more by querying 1 extra without fetching all data if possible,
-    # or just checking if len(docs) == limit. 
-    # If len(docs) < limit, there is no more. If == limit, there *might* be more.
-    has_more = len(docs) == limit
+        rank_pos = {cid: idx for idx, cid in enumerate(ranked_customer_ids)}
+        matched_docs = []
+        # Firestore 'in' filter supports at most 30 values per query
+        for i in range(0, len(ranked_customer_ids), 30):
+            batch_ids = ranked_customer_ids[i:i + 30]
+            matched_docs.extend(convs_ref.where("customer_id", "in", batch_ids).stream())
+
+        matched_docs.sort(
+            key=lambda d: (
+                rank_pos.get((d.to_dict() or {}).get("customer_id"), 999999),
+                -_sort_ts_value((d.to_dict() or {}).get("last_message_at")),
+                d.id,
+            )
+        )
+        if cursor_id:
+            cursor_idx = next((idx for idx, d in enumerate(matched_docs) if d.id == cursor_id), None)
+            if cursor_idx is None:
+                docs = []
+                has_more = False
+            else:
+                start_idx = cursor_idx + 1
+                docs = matched_docs[start_idx : start_idx + limit]
+                has_more = (start_idx + limit) < len(matched_docs)
+        else:
+            has_more = len(matched_docs) > limit
+            docs = matched_docs[:limit]
+    else:
+        query = convs_ref.order_by("last_message_at", direction=Query.DESCENDING).limit(limit)
+
+        if cursor_id:
+            cursor_doc = convs_ref.document(cursor_id).get()
+            if cursor_doc.exists:
+                query = query.start_after(cursor_doc)
+
+        docs = list(query.stream())
+        has_more = len(docs) == limit
 
     # Round robin means the same few agents repeat across many conversations
     # -- resolve each agent id's name at most once per request rather than on
@@ -67,17 +120,11 @@ def get_conversations():
             "profile_photo_url": cust.get("profile_photo_url")
         })
 
-    try:
-        total_unread_query = convs_ref.where("unread_count", ">", 0).count()
-        total_unread = total_unread_query.get()[0][0].value
-    except Exception:
-        total_unread = 0
-
     return jsonify({
         "status": "success", 
         "data": conversations, 
         "has_more": has_more,
-        "total_unread": total_unread
+        "total_unread": _count_unread_conversations(convs_ref)
     }), 200
 
 @bp.route('/<conversation_id>/messages', methods=['GET'])
@@ -117,6 +164,8 @@ def get_messages(conversation_id):
             "media_url": msg.get("media_url"),
             "media_mime_type": msg.get("media_mime_type"),
             "media_filename": msg.get("media_filename"),
+            "reply_to_message_id": msg.get("reply_to_message_id"),
+            "reply_to_preview": msg.get("reply_to_preview"),
             "delivery_status": msg.get("delivery_status"),
             "timestamp": ts.isoformat() if hasattr(ts, "isoformat") else str(ts),
             "sender_name": sender_name
@@ -160,6 +209,7 @@ def send_message(conversation_id):
         if request.content_type and request.content_type.startswith('multipart/form-data'):
             file = request.files.get('file')
             text = request.form.get('text', '')
+            reply_to_message_id = (request.form.get('reply_to_message_id') or '').strip() or None
             if not file:
                 return jsonify({"status": "error", "message": "Missing 'file'"}), 400
 
@@ -167,7 +217,9 @@ def send_message(conversation_id):
             mime_type = file.mimetype
             filename = file.filename
             success, error = WhatsAppService.send_media_message(
-                conversation_id, file_bytes, mime_type, filename, text, sender_id=g.current_user.get("id")
+                conversation_id, file_bytes, mime_type, filename, text,
+                sender_id=g.current_user.get("id"),
+                reply_to_message_id=reply_to_message_id,
             )
         else:
             data = request.get_json()
@@ -175,7 +227,15 @@ def send_message(conversation_id):
                 return jsonify({"status": "error", "message": "Missing 'text' in request body"}), 400
 
             text = data['text']
-            success, error = WhatsAppService.send_message(conversation_id, text, sender_id=g.current_user.get("id"))
+            raw_reply_id = data.get('reply_to_message_id')
+            if raw_reply_id is not None and not isinstance(raw_reply_id, str):
+                return jsonify({"status": "error", "message": "'reply_to_message_id' must be a string"}), 400
+            reply_to_message_id = raw_reply_id.strip() or None if raw_reply_id is not None else None
+            success, error = WhatsAppService.send_message(
+                conversation_id, text,
+                sender_id=g.current_user.get("id"),
+                reply_to_message_id=reply_to_message_id,
+            )
     except (ConversationNotFoundError, CustomerNotFoundError) as e:
         return jsonify({"status": "error", "message": str(e)}), 404
 
@@ -196,6 +256,8 @@ def send_message(conversation_id):
             "media_url": msg.get("media_url"),
             "media_mime_type": msg.get("media_mime_type"),
             "media_filename": msg.get("media_filename"),
+            "reply_to_message_id": msg.get("reply_to_message_id"),
+            "reply_to_preview": msg.get("reply_to_preview"),
             "delivery_status": msg.get("delivery_status"),
             "timestamp": ts.isoformat() if hasattr(ts, "isoformat") else str(ts)
         }

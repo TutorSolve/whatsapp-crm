@@ -22,6 +22,8 @@ class Message:
     media_url: Optional[str] = None
     media_mime_type: Optional[str] = None
     media_filename: Optional[str] = None
+    reply_to_message_id: Optional[str] = None
+    reply_to_preview: Optional[dict] = None
     timestamp: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
 
     def to_dict(self):
@@ -36,6 +38,8 @@ class Message:
             "media_url": self.media_url,
             "media_mime_type": self.media_mime_type,
             "media_filename": self.media_filename,
+            "reply_to_message_id": self.reply_to_message_id,
+            "reply_to_preview": self.reply_to_preview,
             "direction": self.direction,
             "delivery_status": self.delivery_status,
             "timestamp": self.timestamp

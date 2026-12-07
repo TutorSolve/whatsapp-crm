@@ -89,11 +89,23 @@ def hash_phone(phone: str) -> str:
 
 def generate_masked_id() -> str:
     """
-    Generates the agent-facing alias (e.g. "Lead-a1b2c3d4") for a new customer.
-    Deliberately takes no phone-derived input: an earlier version derived this
-    from sha256(phone), which let any agent confirm a customer's identity by
-    hashing a candidate phone number themselves and matching it against the
-    masked_id shown in the UI, partially defeating PII masking.
+    Generates a random 7-character agent-facing code (e.g. "ABF3030") for a new customer.
+    Deliberately takes no phone-derived input so phone numbers remain unguessable.
     """
     import secrets
-    return f"Lead-{secrets.token_hex(4)}"
+    import string
+
+    letters = "".join(secrets.choice(string.ascii_uppercase) for _ in range(3))
+    digits = "".join(secrets.choice(string.digits) for _ in range(4))
+    return f"{letters}{digits}"
+
+
+def generate_unique_masked_id(customers_ref, transaction=None, max_attempts: int = 10) -> str:
+    """Generate a masked_id guaranteed not to collide with existing customer records."""
+    for _ in range(max_attempts):
+        candidate = generate_masked_id()
+        query = customers_ref.where("masked_id", "==", candidate).limit(1)
+        existing = list(query.stream(transaction=transaction) if transaction is not None else query.stream())
+        if not existing:
+            return candidate
+    raise RuntimeError(f"Failed to generate a unique masked_id after {max_attempts} attempts")

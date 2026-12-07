@@ -11,7 +11,7 @@ import type { CurrentUser } from '@/types/auth';
 import type { Conversation } from '@/types/inbox';
 
 function InboxContent({ currentUser }: { currentUser: CurrentUser }) {
-  const { conversations, setConversations, loadError, newMessage, messageStatusUpdate, isConnected, markAsRead, isLoading, isFetchingMore, hasMore, fetchNextPage, setActiveConversationId } = useInbox();
+  const { conversations, setConversations, loadError, newMessage, messageStatusUpdate, isConnected, markAsRead, isLoading, isFetchingMore, hasMore, fetchNextPage, setActiveConversationId, setSearchQuery } = useInbox();
 
   const [activeChat, setActiveChat] = useState<string | null>(null);
   const [isNoteMode, setIsNoteMode] = useState(false);
@@ -124,6 +124,7 @@ function InboxContent({ currentUser }: { currentUser: CurrentUser }) {
           isFetchingMore={isFetchingMore}
           hasMore={hasMore}
           fetchNextPage={fetchNextPage}
+          onSearchChange={setSearchQuery}
         />
       </div>
 

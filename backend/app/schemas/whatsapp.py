@@ -10,6 +10,7 @@ class MessageSchema(Schema):
     id = fields.Str(required=True)
     timestamp = fields.Str(required=True)
     type = fields.Str(required=True)
+    context = fields.Dict(required=False, allow_none=True)
     text = fields.Nested(TextBodySchema, required=False)
     image = fields.Dict(required=False)
     video = fields.Dict(required=False)

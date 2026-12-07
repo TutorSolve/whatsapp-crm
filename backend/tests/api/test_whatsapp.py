@@ -343,6 +343,7 @@ def test_whatsapp_webhook_receive_missing_profile_name(client, mock_db_client):
     assert response.status_code == 200
     assert response.get_json()["status"] == "success"
 
+
 def test_whatsapp_webhook_receive_missing_profile_dict(client, mock_db_client):
     """
     Test that an incoming message where the contact object has no profile dict
@@ -373,6 +374,7 @@ def test_whatsapp_webhook_receive_missing_profile_dict(client, mock_db_client):
     assert response.status_code == 200
     assert response.get_json()["status"] == "success"
 
+
 def test_whatsapp_webhook_receive_missing_contacts_array(client, mock_db_client):
     """
     Test that an incoming message where contacts array is omitted
@@ -401,4 +403,79 @@ def test_whatsapp_webhook_receive_missing_contacts_array(client, mock_db_client)
     response = client.post("/webhook", json=payload)
     assert response.status_code == 200
     assert response.get_json()["status"] == "success"
+
+
+def test_whatsapp_webhook_preserves_reply_context_and_links_original_message(client, mock_db_client, mocker):
+    from app.models.customer import Customer
+    from app.models.conversation import Conversation
+    from app.models.message import Message
+    from app.core.security import encrypt_phone, hash_phone
+
+    mock_emit = mocker.patch("app.core.socket_events.socketio.emit")
+
+    phone = "16505558888"
+    c = Customer(
+        id=hash_phone(phone),
+        phone_hash=hash_phone(phone),
+        real_phone_number_encrypted=encrypt_phone(phone),
+        masked_id="CTX1001",
+        whatsapp_name="Riya",
+    )
+    mock_db_client.collection("customers").document(c.id).set(c.to_dict())
+
+    conv = Conversation(id="conv_ctx", customer_id=c.id, status="OPEN")
+    mock_db_client.collection("conversations").document(conv.id).set(conv.to_dict())
+
+    outbound = Message(
+        id="msg_agent_orig",
+        conversation_id=conv.id,
+        meta_message_id="wamid.agent.777",
+        sender_type="AGENT",
+        message_type="TEXT",
+        text_body="Please share your syllabus PDF",
+        direction="OUTBOUND",
+        delivery_status="DELIVERED",
+    )
+    mock_db_client.collection("messages").document(outbound.id).set(outbound.to_dict())
+
+    payload = {
+        "object": "whatsapp_business_account",
+        "entry": [{
+            "id": "123",
+            "changes": [{
+                "field": "messages",
+                "value": {
+                    "messaging_product": "whatsapp",
+                    "contacts": [{"profile": {"name": "Riya"}, "wa_id": phone}],
+                    "messages": [{
+                        "from": phone,
+                        "id": "wamid.cust.reply.888",
+                        "timestamp": "1603059300",
+                        "context": {
+                            "from": "15550001111",
+                            "id": "wamid.agent.777",
+                        },
+                        "type": "text",
+                        "text": {"body": "Sure, sending it now!"}
+                    }]
+                }
+            }]
+        }]
+    }
+
+    response = client.post("/webhook", json=payload)
+    assert response.status_code == 200
+    assert response.get_json()["status"] == "success"
+
+    msgs = [m.to_dict() for m in mock_db_client.collection("messages").stream()]
+    inbound = next(m for m in msgs if m.get("meta_message_id") == "wamid.cust.reply.888")
+    assert inbound["reply_to_message_id"] == outbound.id
+    assert inbound["reply_to_preview"]["text_snippet"] == "Please share your syllabus PDF"
+
+    new_msg_calls = [c for c in mock_emit.call_args_list if c[0][0] == "new_message"]
+    assert new_msg_calls
+    emitted_msg = new_msg_calls[0][0][1]["message"]
+    assert emitted_msg["reply_to_message_id"] == outbound.id
+    assert emitted_msg["reply_to_preview"]["text_snippet"] == "Please share your syllabus PDF"
+
 

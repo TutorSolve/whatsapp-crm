@@ -1,4 +1,9 @@
 import os
+from dotenv import load_dotenv
+
+# Load .env before create_app() so config/Firebase read the local environment.
+load_dotenv()
+
 from app import create_app
 from app.db.firebase import db
 from app.models.user import User

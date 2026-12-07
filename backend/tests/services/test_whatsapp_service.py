@@ -825,4 +825,87 @@ def test_extract_meta_error_handles_file_type_whitelist_rejection(mocker):
     assert "pdf" in extracted.lower()
 
 
+def test_process_incoming_message_updates_search_index_and_handles_missing_reply_context(app, mock_db_client, mocker):
+    from app.services.search_index import search_index
+
+    WhatsAppService.process_incoming_message(
+        phone="16505559900",
+        name="Kavya",
+        text="Hello!",
+        meta_message_id="wamid.kv.1",
+        reply_to_meta_message_id="wamid.does.not.exist",
+    )
+
+    hits = search_index.search("Kavya")
+    assert len(hits) == 1
+
+    msgs = [m.to_dict() for m in mock_db_client.collection("messages").stream()]
+    saved = next(m for m in msgs if m.get("meta_message_id") == "wamid.kv.1")
+    assert saved.get("reply_to_message_id") is None
+    assert saved.get("reply_to_preview") == {
+        "sender_label": "Message",
+        "message_type": "TEXT",
+        "text_snippet": "Original message unavailable",
+    }
+
+    # Existing customer updates whatsapp_name and search_index live
+    WhatsAppService.process_incoming_message(
+        phone="16505559900",
+        name="Kavya Nair",
+        text="Updated name!",
+        meta_message_id="wamid.kv.2",
+    )
+    assert search_index.search("Nair") == hits
+    cust = mock_db_client.collection("customers").document(hits[0]).get().to_dict()
+    assert cust["whatsapp_name"] == "Kavya Nair"
+
+
+def test_process_incoming_message_does_not_drop_message_if_quote_lookup_fails(app, mock_db_client, mocker):
+    mock_emit = mocker.patch("app.core.socket_events.socketio.emit")
+    mocker.patch("app.services.whatsapp_service._build_reply_preview", side_effect=RuntimeError("Transient Firestore read error"))
+
+    phone = "16505559911"
+    phone_hash_val = hash_phone(phone)
+    customer = Customer(
+        id=phone_hash_val,
+        phone_hash=phone_hash_val,
+        real_phone_number_encrypted=encrypt_phone(phone),
+        masked_id="RES1001",
+        whatsapp_name="Meera",
+    )
+    mock_db_client.collection("customers").document(customer.id).set(customer.to_dict())
+    conv = Conversation(id="conv_quote_err", customer_id=customer.id, status="OPEN")
+    mock_db_client.collection("conversations").document(conv.id).set(conv.to_dict())
+    orig = Message(
+        id="msg_orig_err",
+        conversation_id=conv.id,
+        meta_message_id="wamid.orig.err",
+        sender_type="AGENT",
+        message_type="TEXT",
+        text_body="Previous msg",
+        direction="OUTBOUND",
+        delivery_status="SENT",
+    )
+    mock_db_client.collection("messages").document(orig.id).set(orig.to_dict())
+
+    WhatsAppService.process_incoming_message(
+        phone=phone,
+        name="Meera",
+        text="Important customer reply",
+        meta_message_id="wamid.cust.important",
+        reply_to_meta_message_id="wamid.orig.err",
+    )
+
+    msgs = [m.to_dict() for m in mock_db_client.collection("messages").stream()]
+    saved = next((m for m in msgs if m.get("meta_message_id") == "wamid.cust.important"), None)
+    assert saved is not None
+    assert saved["text_body"] == "Important customer reply"
+    assert saved["reply_to_message_id"] is None
+    assert saved["reply_to_preview"]["text_snippet"] == "Original message unavailable"
+    assert any(c[0][0] == "new_message" for c in mock_emit.call_args_list)
+
+
+
+
+
 

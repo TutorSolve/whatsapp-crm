@@ -120,6 +120,8 @@ def webhook():
                 profile = contact.get('profile') or {}
                 name = profile.get('name') or 'Customer'
                 meta_message_id = message.get('id')
+                context_obj = message.get('context') or {}
+                reply_to_meta_message_id = context_obj.get('id') if isinstance(context_obj, dict) else None
                 
                 text_body = None
                 media_id = None
@@ -139,7 +141,8 @@ def webhook():
                 try:
                     WhatsAppService.process_incoming_message(
                         phone=phone, name=name, text=text_body, meta_message_id=meta_message_id,
-                        media_id=media_id, mime_type=mime_type, msg_type=msg_type, filename=filename
+                        media_id=media_id, mime_type=mime_type, msg_type=msg_type, filename=filename,
+                        reply_to_meta_message_id=reply_to_meta_message_id
                     )
                 except Exception:
                     # Meta retries on anything but 200, which would hammer us with the same

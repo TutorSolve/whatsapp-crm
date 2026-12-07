@@ -4,6 +4,8 @@ from mockfirestore import MockFirestore
 
 @pytest.fixture(autouse=True)
 def mock_db_client(mocker):
+    from app.services.search_index import search_index
+    search_index.clear()
     mock_db = MockFirestore()
     mocker.patch('app.db.firebase.db.client', mock_db)
     return mock_db
