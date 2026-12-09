@@ -3,7 +3,7 @@ services:
     build:
       context: ./backend
     ports:
-      - "5000:5000"
+      - "127.0.0.1:5000:5000"
     env_file:
       # Never baked into the image (see backend/.dockerignore) -- copy
       # backend/.env.example to backend/.env and fill in real values first.

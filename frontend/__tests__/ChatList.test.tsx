@@ -4,6 +4,10 @@ import '@testing-library/jest-dom';
 import ChatList from '../src/components/inbox/ChatList';
 import type { Conversation } from '../src/types/inbox';
 
+jest.mock('@/context/AuthContext', () => ({
+  useAuth: () => ({ user: { id: 'agent-1', role: 'AGENT' } }),
+}));
+
 function makeConversation(overrides: Partial<Conversation>): Conversation {
   return {
     id: 'conv_default',

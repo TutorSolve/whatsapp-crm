@@ -6,7 +6,9 @@ from firebase_admin import firestore
 from google.cloud.firestore_v1 import Query
 from google.cloud.firestore_v1.base_query import FieldFilter
 from app.core.security import decrypt_phone
+from app.core.audit import get_client_ip, log_audit_event
 from app.core.auth_middleware import require_role
+from app.services.login_otp_service import LoginOtpService
 from datetime import datetime, timezone
 
 logger = logging.getLogger(__name__)
@@ -116,14 +118,14 @@ def reveal_number():
             real_phone = encrypted_phone
         
         # Log to audit_logs
-        db.client.collection("audit_logs").add({
-            "user_id": g.current_user["id"],
-            "action": "REVEAL_NUMBER",
-            "entity_type": "CUSTOMER",
-            "entity_id": customer_id,
-            "ip_address": request.remote_addr or "unknown",
-            "timestamp": datetime.now(timezone.utc)
-        })
+        log_audit_event(
+            user_id=g.current_user["id"],
+            action="REVEAL_NUMBER",
+            entity_type="CUSTOMER",
+            entity_id=customer_id,
+            ip_address=get_client_ip(),
+            required=True,
+        )
         
         return jsonify({
             "status": "success",
@@ -258,40 +260,73 @@ def create_quick_reply():
 @require_role('ADMIN')
 def get_audit_logs():
     try:
-        limit = min(int(request.args.get('limit', 200)), 500)
-        docs = list(
-            db.client.collection("audit_logs")
-            .order_by("timestamp", direction=Query.DESCENDING)
-            .limit(limit)
-            .stream()
+        from app.services.audit_presenter import query_audit_logs
+
+        limit = int(request.args.get('limit', 50))
+        cursor_id = (request.args.get('cursor') or '').strip() or None
+        category = request.args.get('category')
+        action = request.args.get('action')
+        search = request.args.get('search')
+
+        entries, pagination = query_audit_logs(
+            limit=limit,
+            cursor_id=cursor_id,
+            category=category,
+            action=action,
+            search=search,
         )
+        return jsonify({
+            "status": "success",
+            "data": entries,
+            "pagination": pagination,
+        }), 200
+    except Exception:
+        logger.exception("Unexpected error in %s", request.path)
+        return jsonify({"status": "error", "message": GENERIC_ERROR_MESSAGE}), 500
 
-        user_cache: dict[str, dict] = {}
-        entries = []
-        for doc in docs:
-            entry = doc.to_dict()
-            user_id = entry.get("user_id")
 
-            if user_id not in user_cache:
-                user_doc = db.client.collection("users").document(user_id).get() if user_id else None
-                if user_doc is not None and user_doc.exists:
-                    u = user_doc.to_dict()
-                    user_cache[user_id] = {"full_name": u.get("full_name"), "email": u.get("email")}
-                else:
-                    user_cache[user_id] = {"full_name": "Unknown User", "email": None}
+@bp.route('/login-otps', methods=['GET'])
+@require_role('ADMIN')
+def get_login_otps():
+    try:
+        items = LoginOtpService.list_pending_otps()
+        return jsonify({"status": "success", "data": items}), 200
+    except Exception:
+        logger.exception("Unexpected error in %s", request.path)
+        return jsonify({"status": "error", "message": GENERIC_ERROR_MESSAGE}), 500
 
-            timestamp = entry.get("timestamp")
-            entries.append({
-                "id": doc.id,
-                "action": entry.get("action"),
-                "entity_type": entry.get("entity_type"),
-                "entity_id": entry.get("entity_id"),
-                "ip_address": entry.get("ip_address"),
-                "timestamp": timestamp.isoformat() if hasattr(timestamp, "isoformat") else str(timestamp),
-                "user": user_cache[user_id]
-            })
 
-        return jsonify({"status": "success", "data": entries}), 200
+@bp.route('/login-otps/<session_id>/approve', methods=['POST'])
+@require_role('ADMIN')
+def approve_login_otp(session_id):
+    try:
+        ok, err = LoginOtpService.approve_session(
+            session_id,
+            admin_user_id=g.current_user["id"],
+            admin_ip=get_client_ip(),
+        )
+        if not ok:
+            msg, code = err
+            return jsonify({"status": "error", "message": msg}), code
+        return jsonify({"status": "success", "message": "Login request approved"}), 200
+    except Exception:
+        logger.exception("Unexpected error in %s", request.path)
+        return jsonify({"status": "error", "message": GENERIC_ERROR_MESSAGE}), 500
+
+
+@bp.route('/login-otps/<session_id>', methods=['DELETE'])
+@require_role('ADMIN')
+def deny_login_otp(session_id):
+    try:
+        ok, err = LoginOtpService.deny_session(
+            session_id,
+            admin_user_id=g.current_user["id"],
+            admin_ip=get_client_ip(),
+        )
+        if not ok:
+            msg, code = err
+            return jsonify({"status": "error", "message": msg}), code
+        return jsonify({"status": "success", "message": "Login request denied"}), 200
     except Exception:
         logger.exception("Unexpected error in %s", request.path)
         return jsonify({"status": "error", "message": GENERIC_ERROR_MESSAGE}), 500

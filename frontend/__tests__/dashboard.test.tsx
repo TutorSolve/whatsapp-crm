@@ -1,6 +1,11 @@
 import { render, screen, waitFor } from '@testing-library/react';
-import DashboardPage from '@/app/dashboard/page';
+import DashboardPage from '@/app/(app)/dashboard/page';
 import '@testing-library/jest-dom';
+import AppLayout from '@/app/(app)/layout';
+
+jest.mock('@/hooks/useSocket', () => ({
+  useSocket: () => ({ isConnected: false, on: jest.fn(), off: jest.fn() }),
+}));
 
 // Mock fetch for the API calls (auth verification + conversations fetch)
 global.fetch = jest.fn((url: string) => {
@@ -27,21 +32,21 @@ global.fetch = jest.fn((url: string) => {
   return Promise.reject(new Error('not found'));
 }) as jest.Mock;
 
-const mockPush = jest.fn();
+const mockReplace = jest.fn();
 
 jest.mock('next/navigation', () => ({
-  useRouter: () => ({ push: mockPush }),
+  useRouter: () => ({ replace: mockReplace }),
   usePathname: () => '/dashboard',
 }));
 
 describe('Dashboard Inbox UI', () => {
   beforeEach(() => {
     jest.clearAllMocks();
-    mockPush.mockClear();
+    mockReplace.mockClear();
   });
 
   it('renders the 3-pane layout securely masking customer data', async () => {
-    render(<DashboardPage />);
+    render(<AppLayout><DashboardPage /></AppLayout>);
     
     // Check loading state
     expect(screen.getByText(/Loading/i)).toBeInTheDocument();
@@ -63,7 +68,7 @@ describe('Dashboard Inbox UI', () => {
       return Promise.reject(new Error('not found'));
     });
 
-    render(<DashboardPage />);
+    render(<AppLayout><DashboardPage /></AppLayout>);
     await waitFor(() => {
       expect(screen.getByText('No conversations found')).toBeInTheDocument();
     });
@@ -75,9 +80,9 @@ describe('Dashboard Inbox UI', () => {
       return Promise.reject(new Error('not found'));
     });
 
-    render(<DashboardPage />);
+    render(<AppLayout><DashboardPage /></AppLayout>);
     await waitFor(() => {
-      expect(mockPush).toHaveBeenCalledWith('/login');
+      expect(mockReplace).toHaveBeenCalledWith('/login');
     });
   });
 });

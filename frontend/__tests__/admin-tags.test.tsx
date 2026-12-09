@@ -1,7 +1,9 @@
 import '@testing-library/jest-dom'
 import { render, screen, waitFor, fireEvent } from '@testing-library/react'
+import { AuthProvider } from '@/context/AuthContext';
+import { useTagsStore } from '@/store/tagsStore';
 import { useRouter } from 'next/navigation'
-import TagsPage from '@/app/admin/tags/page'
+import TagsPage from '@/app/(app)/admin/tags/page'
 
 jest.mock('next/navigation', () => ({
   useRouter: jest.fn(),
@@ -17,6 +19,7 @@ const mockAgentUser = { id: '2', email: 'agent@test.com', full_name: 'Agent User
 
 describe('Admin Tags Page', () => {
   beforeEach(() => {
+    useTagsStore.setState(useTagsStore.getInitialState(), true);
     (useRouter as jest.Mock).mockReturnValue({ push: jest.fn() });
   });
 
@@ -32,7 +35,7 @@ describe('Admin Tags Page', () => {
       return Promise.resolve({ ok: true, json: async () => ({ status: 'success', data: mockTags }) });
     });
 
-    render(<TagsPage />)
+    render(<AuthProvider><TagsPage /></AuthProvider>)
 
     await waitFor(() => {
       expect(screen.getByText('VIP')).toBeInTheDocument();
@@ -53,7 +56,7 @@ describe('Admin Tags Page', () => {
       return Promise.resolve({ ok: true, json: async () => ({ status: 'success', data: [] }) });
     });
 
-    render(<TagsPage />)
+    render(<AuthProvider><TagsPage /></AuthProvider>)
     await waitFor(() => screen.getByRole('button', { name: /add tag/i }));
 
     fireEvent.click(screen.getByRole('button', { name: /add tag/i }));
@@ -76,7 +79,7 @@ describe('Admin Tags Page', () => {
       return Promise.resolve({ ok: true, json: async () => ({ status: 'success', data: mockTags }) });
     });
 
-    render(<TagsPage />)
+    render(<AuthProvider><TagsPage /></AuthProvider>)
     await waitFor(() => screen.getByText('VIP'));
 
     fireEvent.click(screen.getByTitle('Delete tag'));
@@ -87,7 +90,7 @@ describe('Admin Tags Page', () => {
     });
   });
 
-  it('shows a not-authorized message for non-admin roles', async () => {
+  it('gives agents read-only access', async () => {
     global.fetch = jest.fn().mockImplementation((url: string) => {
       if (url.includes('/api/auth/me')) {
         return Promise.resolve({ ok: true, json: async () => ({ status: 'success', data: mockAgentUser }) });
@@ -95,10 +98,10 @@ describe('Admin Tags Page', () => {
       return Promise.resolve({ ok: true, json: async () => ({ status: 'success', data: [] }) });
     });
 
-    render(<TagsPage />)
+    render(<AuthProvider><TagsPage /></AuthProvider>)
 
-    await waitFor(() => {
-      expect(screen.getByText(/only administrators/i)).toBeInTheDocument();
-    });
+    expect(await screen.findByRole('heading', { name: 'Tags' })).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /add tag/i })).not.toBeInTheDocument();
+    expect(screen.queryByTitle('Delete tag')).not.toBeInTheDocument();
   });
 })

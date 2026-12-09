@@ -1,4 +1,17 @@
+import hmac
+
 import pytest
+
+
+def _post_signed_webhook(client, payload):
+    body = client.application.json.dumps(payload).encode()
+    secret = client.application.config["WHATSAPP_APP_SECRET"].encode()
+    digest = hmac.digest(secret, body, "sha256").hex()
+    return client.post(
+        "/webhook", data=body, content_type="application/json",
+        headers={"X-Hub-Signature-256": f"sha256={digest}"},
+    )
+
 
 def test_whatsapp_webhook_verify_success(client, app, monkeypatch):
     """
@@ -74,7 +87,7 @@ def test_whatsapp_webhook_receive_text_success(client, mock_db_client):
         }]
     }
 
-    response = client.post("/webhook", json=valid_payload)
+    response = _post_signed_webhook(client, valid_payload)
     assert response.status_code == 200
     assert response.get_json()["status"] == "success"
 
@@ -103,7 +116,7 @@ def test_whatsapp_webhook_receive_status_update(client, mock_db_client):
     A status webhook is acknowledged with 200 OK and safely ignored (no crash)
     when it doesn't match any known message.
     """
-    response = client.post("/webhook", json=_status_payload("wamid.unknown", "delivered"))
+    response = _post_signed_webhook(client, _status_payload("wamid.unknown", "delivered"))
     assert response.status_code == 200
     assert response.get_json()["status"] == "success"
 
@@ -124,7 +137,7 @@ def test_status_update_advances_delivery_status(client, mock_db_client):
     )
     mock_db_client.collection("messages").document(msg.id).set(msg.to_dict())
 
-    response = client.post("/webhook", json=_status_payload("wamid.abc", "delivered"))
+    response = _post_signed_webhook(client, _status_payload("wamid.abc", "delivered"))
     assert response.status_code == 200
 
     updated = mock_db_client.collection("messages").document(msg.id).get().to_dict()
@@ -147,7 +160,7 @@ def test_status_update_progresses_from_delivered_to_read(client, mock_db_client)
     )
     mock_db_client.collection("messages").document(msg.id).set(msg.to_dict())
 
-    response = client.post("/webhook", json=_status_payload("wamid.def", "read"))
+    response = _post_signed_webhook(client, _status_payload("wamid.def", "read"))
     assert response.status_code == 200
 
     updated = mock_db_client.collection("messages").document(msg.id).get().to_dict()
@@ -174,7 +187,7 @@ def test_status_update_does_not_regress_from_read_to_delivered(client, mock_db_c
     )
     mock_db_client.collection("messages").document(msg.id).set(msg.to_dict())
 
-    response = client.post("/webhook", json=_status_payload("wamid.ghi", "delivered"))
+    response = _post_signed_webhook(client, _status_payload("wamid.ghi", "delivered"))
     assert response.status_code == 200
 
     updated = mock_db_client.collection("messages").document(msg.id).get().to_dict()
@@ -197,7 +210,7 @@ def test_status_update_failed_always_applies(client, mock_db_client):
     )
     mock_db_client.collection("messages").document(msg.id).set(msg.to_dict())
 
-    response = client.post("/webhook", json=_status_payload("wamid.jkl", "failed"))
+    response = _post_signed_webhook(client, _status_payload("wamid.jkl", "failed"))
     assert response.status_code == 200
 
     updated = mock_db_client.collection("messages").document(msg.id).get().to_dict()
@@ -229,7 +242,7 @@ def test_whatsapp_webhook_receive_supported_image_media(client, mock_db_client):
         }]
     }
 
-    response = client.post("/webhook", json=image_payload)
+    response = _post_signed_webhook(client, image_payload)
     assert response.status_code == 200
     assert response.get_json()["status"] == "success"
 
@@ -259,7 +272,7 @@ def test_whatsapp_webhook_receive_unsupported_media(client, mock_db_client):
         }]
     }
 
-    response = client.post("/webhook", json=sticker_payload)
+    response = _post_signed_webhook(client, sticker_payload)
     assert response.status_code == 200
     assert response.get_json()["status"] == "ignored"
     assert response.get_json()["reason"] == "unsupported_type_sticker"
@@ -274,7 +287,7 @@ def test_whatsapp_webhook_malformed_payload(client):
         "entry": []
     }
 
-    response = client.post("/webhook", json=invalid_payload)
+    response = _post_signed_webhook(client, invalid_payload)
     assert response.status_code == 400
     assert response.get_json()["status"] == "error"
     assert response.get_json()["message"]
@@ -306,7 +319,7 @@ def test_whatsapp_webhook_receive_stores_meta_message_id(client, app, mock_db_cl
         }]
     }
 
-    response = client.post("/webhook", json=payload)
+    response = _post_signed_webhook(client, payload)
     assert response.status_code == 200
 
     messages = list(mock_db_client.collection("messages").where("meta_message_id", "==", "wamid.unique-1").stream())
@@ -339,7 +352,7 @@ def test_whatsapp_webhook_receive_missing_profile_name(client, mock_db_client):
         }]
     }
 
-    response = client.post("/webhook", json=payload)
+    response = _post_signed_webhook(client, payload)
     assert response.status_code == 200
     assert response.get_json()["status"] == "success"
 
@@ -370,7 +383,7 @@ def test_whatsapp_webhook_receive_missing_profile_dict(client, mock_db_client):
         }]
     }
 
-    response = client.post("/webhook", json=payload)
+    response = _post_signed_webhook(client, payload)
     assert response.status_code == 200
     assert response.get_json()["status"] == "success"
 
@@ -400,7 +413,7 @@ def test_whatsapp_webhook_receive_missing_contacts_array(client, mock_db_client)
         }]
     }
 
-    response = client.post("/webhook", json=payload)
+    response = _post_signed_webhook(client, payload)
     assert response.status_code == 200
     assert response.get_json()["status"] == "success"
 
@@ -463,7 +476,7 @@ def test_whatsapp_webhook_preserves_reply_context_and_links_original_message(cli
         }]
     }
 
-    response = client.post("/webhook", json=payload)
+    response = _post_signed_webhook(client, payload)
     assert response.status_code == 200
     assert response.get_json()["status"] == "success"
 
@@ -479,3 +492,48 @@ def test_whatsapp_webhook_preserves_reply_context_and_links_original_message(cli
     assert emitted_msg["reply_to_preview"]["text_snippet"] == "Please share your syllabus PDF"
 
 
+def test_webhook_failed_status_logs_meta_errors(client, caplog):
+    import logging
+    payload = {
+        "object": "whatsapp_business_account",
+        "entry": [{
+            "id": "123",
+            "changes": [{
+                "field": "messages",
+                "value": {
+                    "messaging_product": "whatsapp",
+                    "statuses": [{
+                        "id": "wamid.failed.1",
+                        "status": "failed",
+                        "errors": [{"code": 131030, "title": "Recipient phone number not in allowed list"}],
+                    }],
+                },
+            }],
+        }],
+    }
+    with caplog.at_level(logging.WARNING):
+        res = _post_signed_webhook(client, payload)
+
+    assert res.status_code == 200
+    assert any("131030" in record.message for record in caplog.records)
+
+
+
+
+@pytest.mark.parametrize("headers", [{}, {"X-Hub-Signature-256": "sha256=invalid"}])
+def test_webhook_rejects_unverified_posts(app, client, mocker, headers):
+    app.config["WHATSAPP_APP_SECRET"] = "test-app-secret"
+    process = mocker.patch("app.services.whatsapp_service.WhatsAppService.process_status_update")
+
+    response = client.post("/webhook", json=_status_payload("wamid.test", "read"), headers=headers)
+
+    assert response.status_code == 403
+    process.assert_not_called()
+
+
+def test_webhook_requires_a_configured_app_secret(app, client):
+    app.config["WHATSAPP_APP_SECRET"] = ""
+
+    response = client.post("/webhook", json=_status_payload("wamid.test", "read"))
+
+    assert response.status_code == 503

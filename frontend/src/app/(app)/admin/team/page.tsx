@@ -1,7 +1,7 @@
 'use client';
 
-import React, { useState, useEffect } from 'react';
-import { Users, Plus, X, Trash2, UserX, UserCheck } from 'lucide-react';
+import React, { useState, useEffect, useCallback } from 'react';
+import { Users, Plus, X, Trash2, UserX, UserCheck, ShieldAlert, Copy, Check, KeyRound } from 'lucide-react';
 import { API_URL } from '@/lib/config';
 import { Button } from '@/components/ui/Button';
 import { Input } from '@/components/ui/Input';
@@ -11,9 +11,25 @@ import { LoadingState } from '@/components/ui/LoadingState';
 import { ConfirmModal } from '@/components/ui/ConfirmModal';
 import { useTeamStore } from '@/store/teamStore';
 import { useAuth } from '@/context/AuthContext';
+import { useSocket } from '@/hooks/useSocket';
+
+interface PendingOtpRequest {
+  id: string;
+  user_id: string;
+  user_name: string;
+  user_email: string;
+  user_role: string;
+  ip_address: string;
+  otp_code: string | null;
+  status: string;
+  expires_at: string | null;
+}
 
 function TeamManagementContent() {
   const { users, isLoading: isFetchingUsers, error, fetch: fetchUsers, setUsers, invalidate } = useTeamStore();
+  const { on, off } = useSocket();
+  const [pendingOtps, setPendingOtps] = useState<PendingOtpRequest[]>([]);
+  const [copiedOtpId, setCopiedOtpId] = useState<string | null>(null);
   const [isModalOpen, setIsModalOpen] = useState(false);
   const [isLoading, setIsLoading] = useState(false);
   const [formError, setFormError] = useState('');
@@ -27,8 +43,126 @@ function TeamManagementContent() {
     role: 'AGENT'
   });
 
+  const fetchPendingOtps = useCallback(async () => {
+    try {
+      const res = await fetch(`${API_URL}/api/admin/login-otps`, { credentials: 'include' });
+      if (res.ok) {
+        const payload = await res.json().catch(() => null);
+        if (Array.isArray(payload?.data)) {
+          setPendingOtps(payload.data);
+        }
+      }
+    } catch {
+      // Non-fatal: table still loads
+    }
+  }, []);
+
   // Fetch on mount — store's TTL guard makes this a no-op if data is fresh
-  useEffect(() => { fetchUsers(); }, [fetchUsers]);
+  useEffect(() => {
+    let active = true;
+    fetchUsers();
+    Promise.resolve().then(() => {
+      if (active) void fetchPendingOtps();
+    });
+    return () => {
+      active = false;
+    };
+  }, [fetchUsers, fetchPendingOtps]);
+
+  useEffect(() => {
+    const onOtpRequested = (payload: unknown) => {
+      const req = payload as PendingOtpRequest;
+      if (!req?.id) return;
+      setPendingOtps((prev) => [req, ...prev.filter((item) => item.id !== req.id)]);
+      // Decrypted otp_code is intentionally omitted from Socket.IO alerts; fetch via admin REST API.
+      void fetchPendingOtps();
+    };
+    const onOtpUpdated = (payload: unknown) => {
+      const data = payload as { id?: string; status?: string };
+      if (!data?.id) return;
+      if (data.status && data.status !== 'PENDING') {
+        setPendingOtps((prev) => prev.filter((item) => item.id !== data.id));
+      }
+    };
+    on('login_otp_requested', onOtpRequested);
+    on('login_otp_updated', onOtpUpdated);
+    const onFocusOrVisible = () => {
+      if (typeof document === 'undefined' || document.visibilityState === 'visible') {
+        fetchPendingOtps();
+      }
+    };
+    window.addEventListener('focus', onFocusOrVisible);
+    document.addEventListener('visibilitychange', onFocusOrVisible);
+    return () => {
+      off('login_otp_requested', onOtpRequested);
+      off('login_otp_updated', onOtpUpdated);
+      window.removeEventListener('focus', onFocusOrVisible);
+      document.removeEventListener('visibilitychange', onFocusOrVisible);
+    };
+  }, [on, off, fetchPendingOtps]);
+
+  const handleCopyOtp = async (otpId: string, otpCode: string) => {
+    try {
+      await navigator.clipboard.writeText(otpCode);
+      setCopiedOtpId(otpId);
+      setTimeout(() => setCopiedOtpId((cur) => (cur === otpId ? null : cur)), 2000);
+    } catch {
+      setMutationError('Failed to copy OTP to clipboard');
+    }
+  };
+
+  const handleApproveOtp = async (otpId: string) => {
+    try {
+      const res = await fetch(`${API_URL}/api/admin/login-otps/${otpId}/approve`, {
+        method: 'POST',
+        credentials: 'include',
+      });
+      if (res.ok) {
+        setPendingOtps((prev) => prev.filter((item) => item.id !== otpId));
+        setSuccess('Login request approved');
+      } else {
+        const payload = await res.json().catch(() => null);
+        setMutationError(payload?.message || 'Failed to approve login request');
+      }
+    } catch {
+      setMutationError('Failed to approve login request');
+    }
+  };
+
+  const handleDenyOtp = async (otpId: string) => {
+    try {
+      const res = await fetch(`${API_URL}/api/admin/login-otps/${otpId}`, {
+        method: 'DELETE',
+        credentials: 'include',
+      });
+      if (res.ok) {
+        setPendingOtps((prev) => prev.filter((item) => item.id !== otpId));
+        setSuccess('Login request denied');
+      } else {
+        const payload = await res.json().catch(() => null);
+        setMutationError(payload?.message || 'Failed to deny login request');
+      }
+    } catch {
+      setMutationError('Failed to deny login request');
+    }
+  };
+
+  const handleClearKnownIps = async (userId: string, fullName: string) => {
+    try {
+      const res = await fetch(`${API_URL}/api/users/${userId}/known-ips`, {
+        method: 'DELETE',
+        credentials: 'include',
+      });
+      if (res.ok) {
+        setSuccess(`Cleared known IPs for ${fullName}`);
+      } else {
+        const payload = await res.json().catch(() => null);
+        setMutationError(payload?.message || 'Failed to clear known IPs');
+      }
+    } catch {
+      setMutationError('Failed to clear known IPs');
+    }
+  };
 
   const closeModal = () => {
     setIsModalOpen(false);
@@ -169,6 +303,80 @@ function TeamManagementContent() {
         </div>
       )}
 
+      {pendingOtps.length > 0 && (
+        <div className="bg-[var(--color-bg-surface)] rounded-xl border border-amber-200 overflow-hidden shadow-sm">
+          <div className="p-5 border-b border-amber-200 bg-amber-50/70 flex items-center justify-between gap-3">
+            <div className="flex items-center gap-2.5">
+              <ShieldAlert className="w-5 h-5 text-amber-600" />
+              <h2 className="text-base sm:text-lg font-semibold text-[var(--color-text-primary)]">
+                Pending Login OTPs
+              </h2>
+            </div>
+            <span className="text-xs font-semibold px-2.5 py-0.5 rounded-full bg-amber-100 text-amber-800">
+              {pendingOtps.length} pending
+            </span>
+          </div>
+          <div className="divide-y divide-[var(--color-border-subtle)]">
+            {pendingOtps.map((otp) => (
+              <div
+                key={otp.id}
+                className="p-4 sm:px-6 flex flex-col sm:flex-row sm:items-center justify-between gap-4"
+              >
+                <div className="min-w-0">
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <span className="font-semibold text-[var(--color-text-primary)]">{otp.user_name}</span>
+                    <span className="text-xs text-[var(--color-text-secondary)]">{otp.user_email}</span>
+                    <span className="px-2 py-0.5 rounded text-[10px] font-bold bg-slate-100 text-slate-700">
+                      {otp.user_role}
+                    </span>
+                  </div>
+                  <p className="text-xs text-[var(--color-text-secondary)] mt-1">
+                    New IP: <span className="font-mono font-semibold text-[var(--color-text-primary)]">{otp.ip_address}</span>
+                  </p>
+                </div>
+
+                <div className="flex items-center gap-2 flex-wrap">
+                  {otp.otp_code ? (
+                    <span className="font-mono text-base font-bold tracking-widest px-3 py-1.5 rounded-md bg-slate-100 border border-slate-200 text-[var(--color-text-primary)]">
+                      {otp.otp_code}
+                    </span>
+                  ) : null}
+                  {otp.otp_code ? (
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      className="text-xs h-9 px-3 border border-[var(--color-border-subtle)]"
+                      onClick={() => handleCopyOtp(otp.id, otp.otp_code!)}
+                    >
+                      {copiedOtpId === otp.id ? (
+                        <><Check className="w-3.5 h-3.5 mr-1.5" />Copied</>
+                      ) : (
+                        <><Copy className="w-3.5 h-3.5 mr-1.5" />Copy OTP</>
+                      )}
+                    </Button>
+                  ) : null}
+                  <Button
+                    type="button"
+                    className="text-xs h-9 px-3"
+                    onClick={() => handleApproveOtp(otp.id)}
+                  >
+                    Approve
+                  </Button>
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    className="text-xs h-9 px-3 text-[var(--color-status-error)] border border-red-200 hover:bg-red-50"
+                    onClick={() => handleDenyOtp(otp.id)}
+                  >
+                    Deny
+                  </Button>
+                </div>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
       {/* Table Section */}
       <div className="bg-[var(--color-bg-surface)] rounded-xl border border-[var(--color-border-subtle)] overflow-hidden">
         <div className="p-6 border-b border-[var(--color-border-subtle)] bg-[var(--color-bg-base)] flex items-center space-x-3">
@@ -232,6 +440,15 @@ function TeamManagementContent() {
                           </span>
                         ) : (
                           <div className="flex items-center justify-end gap-3">
+                            {(user.role === 'AGENT' || user.role === 'MANAGER') && (
+                              <button
+                                onClick={() => handleClearKnownIps(user.id, user.full_name)}
+                                className="text-[var(--color-text-muted)] hover:text-amber-600 transition-colors"
+                                title="Clear Known IPs"
+                              >
+                                <KeyRound className="w-4 h-4 inline-block" />
+                              </button>
+                            )}
                             {user.system_status === 'ACTIVE' ? (
                               <button
                                 onClick={() => setPendingDeactivateUser(user)}
@@ -294,6 +511,15 @@ function TeamManagementContent() {
                       </span>
                     ) : (
                       <>
+                        {(user.role === 'AGENT' || user.role === 'MANAGER') && (
+                          <button
+                            onClick={() => handleClearKnownIps(user.id, user.full_name)}
+                            className="p-2 text-[var(--color-text-muted)] hover:text-amber-600 hover:bg-amber-50 rounded-lg transition-colors"
+                            title="Clear Known IPs"
+                          >
+                            <KeyRound className="w-4 h-4" />
+                          </button>
+                        )}
                         {user.system_status === 'ACTIVE' ? (
                           <button
                             onClick={() => setPendingDeactivateUser(user)}

@@ -34,6 +34,7 @@ def create_app(test_config=None):
         )
 
     from app.core.config import MAX_UPLOAD_SIZE_BYTES
+    app.config["WHATSAPP_APP_SECRET"] = os.environ.get("WHATSAPP_APP_SECRET", "").strip()
     app.config['MAX_CONTENT_LENGTH'] = MAX_UPLOAD_SIZE_BYTES
 
     if test_config is None:
@@ -58,8 +59,14 @@ def create_app(test_config=None):
 
     # Initialize SocketIO
     from app.core.socket_events import socketio
+    from app.core.ip_utils import TrustedProxyMiddleware
     socketio.init_app(app)
-    app.wsgi_app = SocketIOPrefixMiddleware(app.wsgi_app)
+    wsgi_app = SocketIOPrefixMiddleware(app.wsgi_app)
+    trusted_proxies = max(0, int(os.environ.get("TRUSTED_PROXY_COUNT", "1")))
+    trusted_networks = os.environ.get("TRUSTED_PROXY_NETWORKS", "")
+    if trusted_proxies and trusted_networks.strip():
+        wsgi_app = TrustedProxyMiddleware(wsgi_app, trusted_networks, trusted_proxies)
+    app.wsgi_app = wsgi_app
 
     # Register blueprints
     from app.api import auth, whatsapp, users, conversations, media, admin

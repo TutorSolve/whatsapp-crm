@@ -59,8 +59,7 @@ export const useTemplatesStore = create<TemplatesStore>((set, get) => ({
       });
       const payload = await res.json();
       if (res.ok) {
-        // Clear lastFetchedAt to force a fresh fetch
-        set({ lastFetchedAt: 0 });
+        set({ isLoading: false, lastFetchedAt: 0 });
         await get().fetch();
       } else {
         set({ error: payload.message || 'Failed to sync templates.', isLoading: false });

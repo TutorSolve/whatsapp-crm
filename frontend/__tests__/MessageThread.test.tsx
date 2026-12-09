@@ -3,6 +3,10 @@ import { render, screen, waitFor, fireEvent, act } from '@testing-library/react'
 import '@testing-library/jest-dom';
 import MessageThread from '../src/components/inbox/MessageThread';
 
+jest.mock('@/context/InboxContext', () => ({
+  useInbox: () => ({ markAsRead: jest.fn(), isConnected: true }),
+}));
+
 // Mock fetch
 global.fetch = jest.fn(() =>
   Promise.resolve({
@@ -68,15 +72,15 @@ describe('MessageThread Component', () => {
     });
 
     const fileInput = container.querySelector('input[type="file"]') as HTMLInputElement;
-    const oversizedFile = new File([new Uint8Array(17 * 1024 * 1024)], 'huge.pdf', { type: 'application/pdf' });
+    const oversizedFile = new File([new Uint8Array(17 * 1024 * 1024)], 'huge.mp4', { type: 'video/mp4' });
 
     fireEvent.change(fileInput, { target: { files: [oversizedFile] } });
 
     expect(await screen.findByText(/too large/i)).toBeInTheDocument();
-    expect(screen.queryByText('huge.pdf')).not.toBeInTheDocument();
+    expect(screen.queryByText('huge.mp4')).not.toBeInTheDocument();
   });
 
-  it('rejects an unsupported file type client-side', async () => {
+  it('rejects an unsupported file format client-side', async () => {
     const { container } = render(<MessageThread conversationId="conv_1" />);
 
     await waitFor(() => {
@@ -84,12 +88,12 @@ describe('MessageThread Component', () => {
     });
 
     const fileInput = container.querySelector('input[type="file"]') as HTMLInputElement;
-    const badFile = new File(['#!/bin/sh'], 'script.sh', { type: 'application/x-sh' });
+    const badFile = new File(['unsupported'], 'document.xyz', { type: 'application/x-unknown' });
 
     fireEvent.change(fileInput, { target: { files: [badFile] } });
 
-    expect(await screen.findByText(/unsupported file type/i)).toBeInTheDocument();
-    expect(screen.queryByText('script.sh')).not.toBeInTheDocument();
+    expect(await screen.findByText(/unsupported file format/i)).toBeInTheDocument();
+    expect(screen.queryByText('document.xyz')).not.toBeInTheDocument();
   });
 
   it('accepts a valid attachment with no error', async () => {
@@ -130,7 +134,7 @@ describe('MessageThread Component', () => {
     );
 
     await waitFor(() => {
-      expect(screen.getByText(/window closed/i)).toBeInTheDocument();
+      expect(screen.getByText(/^Closed:$/i)).toBeInTheDocument();
     });
   });
 
@@ -157,7 +161,7 @@ describe('MessageThread Component', () => {
     await waitFor(() => {
       expect(screen.getByText('Hello')).toBeInTheDocument();
     });
-    expect(screen.queryByText(/window closed/i)).not.toBeInTheDocument();
+    expect(screen.queryByText(/^Closed:$/i)).not.toBeInTheDocument();
     // ~90 minutes left -- rendered with an hours component. Avoid asserting
     // the exact minute (rounds down between "now" here and the check inside
     // the component, so it could legitimately read 1h 29m).
@@ -194,7 +198,7 @@ describe('MessageThread Component', () => {
       />
     );
 
-    await waitFor(() => expect(screen.getByText(/window closed/i)).toBeInTheDocument());
+    await waitFor(() => expect(screen.getByText(/^Closed:$/i)).toBeInTheDocument());
     expect(screen.queryByText(/left$/i)).not.toBeInTheDocument();
   });
 
@@ -233,7 +237,7 @@ describe('MessageThread Component', () => {
       />
     );
 
-    await waitFor(() => expect(screen.getByText(/window closed/i)).toBeInTheDocument());
+    await waitFor(() => expect(screen.getByText(/^Closed:$/i)).toBeInTheDocument());
 
     await waitFor(() => {
       expect(screen.getByRole('option', { name: 'order_update' })).toBeInTheDocument();

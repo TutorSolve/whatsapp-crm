@@ -25,7 +25,6 @@
   --color-border-subtle: #e2e8f0; /* slate-200 */
   --color-border-focus: #10b981;
 
-  /* Fonts injected by next/font */
   --font-sans: var(--font-plus-jakarta);
   --font-heading: var(--font-plus-jakarta);
 }
