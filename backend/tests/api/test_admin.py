@@ -428,3 +428,23 @@ def test_get_business_status(client, admin_token, mock_db_client):
         assert response2.status_code == 200
         assert response2.json["data"]["is_open"] is False
 
+
+
+def test_reveal_number_requires_a_durable_audit_event(client, admin_token, mock_db_client, mocker):
+    from app.core.security import encrypt_phone
+
+    customer = mock_db_client.collection("customers").document("cust-1")
+    customer.set({"real_phone_number_encrypted": encrypt_phone("16505551234")})
+    mock_db_client.collection("conversations").document("conv-1").set({"customer_id": customer.id})
+    real_collection = mock_db_client.collection
+
+    def collection_with_audit_outage(name):
+        if name == "audit_logs":
+            raise RuntimeError("audit write unavailable")
+        return real_collection(name)
+
+    mocker.patch.object(mock_db_client, "collection", side_effect=collection_with_audit_outage)
+    response = client.post("/api/admin/reveal-number", json={"conversation_id": "conv-1"},
+                           headers={"Authorization": f"Bearer {admin_token}"})
+    assert response.status_code == 500
+    assert "16505551234" not in response.get_data(as_text=True)

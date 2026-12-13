@@ -1,5 +1,5 @@
 import '@testing-library/jest-dom'
-import { render, screen, fireEvent, waitFor } from '@testing-library/react'
+import { render, screen, fireEvent, waitFor, act } from '@testing-library/react'
 import { useRouter } from 'next/navigation'
 import LoginPage from '@/app/login/page'
 
@@ -113,5 +113,149 @@ describe('Login Page', () => {
     await waitFor(() => {
       expect(mockPush).toHaveBeenCalledWith('/dashboard');
     });
+  });
+
+  it('switches to 6-digit OTP step when login responds with otp_required and verifies code', async () => {
+    (global.fetch as jest.Mock)
+      .mockResolvedValueOnce({
+        ok: true,
+        json: async () => ({
+          status: 'otp_required',
+          data: {
+            otp_session_id: 'sess-web-1',
+            approval_secret: 'sec-web-1',
+            ip_address: '203.0.113.50',
+            expires_in_seconds: 600,
+          },
+        }),
+      })
+      .mockResolvedValueOnce({
+        ok: true,
+        json: async () => ({
+          status: 'success',
+          data: { user: { role: 'AGENT' } },
+        }),
+      });
+
+    render(<LoginPage />);
+
+    fireEvent.change(screen.getByLabelText(/Email/i), { target: { value: 'agent@test.com' } });
+    fireEvent.change(screen.getByLabelText(/Password/i), { target: { value: 'password123' } });
+    fireEvent.click(screen.getByRole('button', { name: /Sign in/i }));
+
+    await waitFor(() => {
+      expect(screen.getByText(/New IP Verification/i)).toBeInTheDocument();
+      expect(screen.getByText(/203\.0\.113\.50/)).toBeInTheDocument();
+    });
+
+    fireEvent.change(screen.getByLabelText(/6-Digit Admin OTP/i), { target: { value: '123456' } });
+    fireEvent.click(screen.getByRole('button', { name: /Verify & Continue/i }));
+
+    await waitFor(() => {
+      expect(global.fetch).toHaveBeenCalledWith(
+        expect.stringContaining('/api/auth/verify-login-otp'),
+        expect.objectContaining({
+          method: 'POST',
+          credentials: 'include',
+          body: JSON.stringify({ otp_session_id: 'sess-web-1', otp: '123456' }),
+        })
+      );
+      expect(mockPush).toHaveBeenCalledWith('/dashboard');
+    });
+  });
+
+  it('auto-completes login when Admin approves via polling', async () => {
+    jest.useFakeTimers();
+    (global.fetch as jest.Mock)
+      .mockResolvedValueOnce({
+        ok: true,
+        json: async () => ({
+          status: 'otp_required',
+          data: {
+            otp_session_id: 'sess-web-2',
+            approval_secret: 'sec-web-2',
+            ip_address: '203.0.113.51',
+            expires_in_seconds: 600,
+          },
+        }),
+      })
+      .mockResolvedValueOnce({
+        ok: true,
+        json: async () => ({
+          status: 'success',
+          data: { user: { role: 'MANAGER' } },
+        }),
+      });
+
+    render(<LoginPage />);
+    fireEvent.change(screen.getByLabelText(/Email/i), { target: { value: 'mgr@test.com' } });
+    fireEvent.change(screen.getByLabelText(/Password/i), { target: { value: 'password123' } });
+    fireEvent.click(screen.getByRole('button', { name: /Sign in/i }));
+
+    await waitFor(() => {
+      expect(screen.getByText(/New IP Verification/i)).toBeInTheDocument();
+    });
+
+    jest.advanceTimersByTime(3100);
+
+    await waitFor(() => {
+      expect(global.fetch).toHaveBeenCalledWith(
+        expect.stringContaining('/api/auth/complete-approved-otp'),
+        expect.objectContaining({ method: 'POST', credentials: 'include' })
+      );
+      expect(mockPush).toHaveBeenCalledWith('/dashboard');
+    });
+    jest.useRealTimers();
+  });
+
+  it('shows denial message for 3 seconds then returns to login form when Admin denies', async () => {
+    jest.useFakeTimers();
+    (global.fetch as jest.Mock)
+      .mockResolvedValueOnce({
+        ok: true,
+        json: async () => ({
+          status: 'otp_required',
+          data: {
+            otp_session_id: 'sess-web-deny',
+            approval_secret: 'sec-web-deny',
+            ip_address: '203.0.113.52',
+            expires_in_seconds: 600,
+          },
+        }),
+      })
+      .mockResolvedValueOnce({
+        ok: false,
+        status: 403,
+        json: async () => ({
+          status: 'error',
+          message: 'Login request was denied by an administrator.',
+        }),
+      });
+
+    render(<LoginPage />);
+    fireEvent.change(screen.getByLabelText(/Email/i), { target: { value: 'agent@test.com' } });
+    fireEvent.change(screen.getByLabelText(/Password/i), { target: { value: 'password123' } });
+    fireEvent.click(screen.getByRole('button', { name: /Sign in/i }));
+
+    await waitFor(() => {
+      expect(screen.getByText(/New IP Verification/i)).toBeInTheDocument();
+    });
+
+    await act(async () => {
+      jest.advanceTimersByTime(3000);
+    });
+
+    await waitFor(() => {
+      expect(screen.getByText(/denied by an administrator/i)).toBeInTheDocument();
+    });
+
+    await act(async () => {
+      jest.advanceTimersByTime(3000);
+    });
+
+    await waitFor(() => {
+      expect(screen.getByRole('heading', { level: 1 })).toHaveTextContent('Sign in to your account');
+    });
+    jest.useRealTimers();
   });
 })

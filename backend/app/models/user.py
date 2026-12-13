@@ -22,6 +22,9 @@ class User:
     # Bumped on password reset so refresh tokens issued before the reset stop
     # working (the token embeds the version it was issued under).
     token_version: int = 0
+    fcm_tokens: list = field(default_factory=list)
+    known_ips: list = field(default_factory=list)
+    otp_exempt: bool = False
 
     def to_dict(self):
         return {
@@ -36,5 +39,8 @@ class User:
             "created_at": self.created_at,
             "last_login": self.last_login,
             "last_assigned_at": self.last_assigned_at,
-            "token_version": self.token_version
+            "token_version": self.token_version,
+            "fcm_tokens": self.fcm_tokens,
+            "known_ips": self.known_ips,
+            "otp_exempt": self.otp_exempt,
         }

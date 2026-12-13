@@ -1,11 +1,17 @@
 import '@testing-library/jest-dom'
 import { render, screen, fireEvent, waitFor } from '@testing-library/react'
+import { AuthProvider } from '@/context/AuthContext';
+import { useTeamStore } from '@/store/teamStore';
 import { useRouter } from 'next/navigation'
-import TeamManagementPage from '@/app/admin/team/page'
+import TeamManagementPage from '@/app/(app)/admin/team/page'
 
 jest.mock('next/navigation', () => ({
   useRouter: jest.fn(),
   usePathname: () => '/admin/team',
+}))
+
+jest.mock('@/hooks/useSocket', () => ({
+  useSocket: () => ({ on: jest.fn(), off: jest.fn() }),
 }))
 
 const mockUsers = [
@@ -20,6 +26,7 @@ describe('Admin Team Management Page', () => {
   const mockPush = jest.fn();
 
   beforeEach(() => {
+    useTeamStore.setState(useTeamStore.getInitialState(), true);
     (useRouter as jest.Mock).mockReturnValue({ push: mockPush });
     global.fetch = jest.fn().mockImplementation((url: string, options) => {
       if (url.includes('/api/auth/me')) {
@@ -30,6 +37,9 @@ describe('Admin Team Management Page', () => {
           ok: true,
           json: async () => ({ status: 'success' })
         });
+      }
+      if (url.includes('/api/admin/login-otps')) {
+        return Promise.resolve({ ok: true, json: async () => ({ status: 'success', data: [] }) });
       }
       // Default to GET /api/users
       return Promise.resolve({
@@ -48,7 +58,7 @@ describe('Admin Team Management Page', () => {
   // classes, which jsdom doesn't evaluate), so every name/email appears twice.
 
   it('renders the team list automatically', async () => {
-    render(<TeamManagementPage />)
+    render(<AuthProvider><TeamManagementPage /></AuthProvider>)
 
     // Wait for users to load
     await waitFor(() => {
@@ -60,7 +70,7 @@ describe('Admin Team Management Page', () => {
   })
 
   it('toggles the Add Employee modal', async () => {
-    render(<TeamManagementPage />)
+    render(<AuthProvider><TeamManagementPage /></AuthProvider>)
     await waitFor(() => screen.getAllByText('Admin User')[0]);
     
     // Modal is initially hidden
@@ -76,7 +86,7 @@ describe('Admin Team Management Page', () => {
   })
 
   it('clears the Create New User form after Cancel and reopening', async () => {
-    render(<TeamManagementPage />)
+    render(<AuthProvider><TeamManagementPage /></AuthProvider>)
     await waitFor(() => screen.getAllByText('Admin User')[0]);
 
     fireEvent.click(screen.getByRole('button', { name: /Add Employee/i }))
@@ -90,7 +100,7 @@ describe('Admin Team Management Page', () => {
   })
 
   it('closes the Add Employee modal when clicking the backdrop, but not when clicking inside the card', async () => {
-    const { container } = render(<TeamManagementPage />)
+    const { container } = render(<AuthProvider><TeamManagementPage /></AuthProvider>)
     await waitFor(() => screen.getAllByText('Admin User')[0]);
 
     fireEvent.click(screen.getByRole('button', { name: /Add Employee/i }))
@@ -107,7 +117,7 @@ describe('Admin Team Management Page', () => {
   })
 
   it('deletes a team member via the confirmation modal', async () => {
-    render(<TeamManagementPage />)
+    render(<AuthProvider><TeamManagementPage /></AuthProvider>)
     await waitFor(() => screen.getAllByText('Agent Bob')[0]);
 
     const deleteButtons = screen.getAllByTitle('Delete User');
@@ -132,7 +142,7 @@ describe('Admin Team Management Page', () => {
       return Promise.resolve({ ok: true, json: async () => ({ status: 'success', data: mockUsers }) });
     });
 
-    render(<TeamManagementPage />)
+    render(<AuthProvider><TeamManagementPage /></AuthProvider>)
     await waitFor(() => screen.getAllByText('Agent Carol')[0]);
 
     const deactivateButtons = screen.getAllByTitle('Deactivate User');
@@ -161,7 +171,7 @@ describe('Admin Team Management Page', () => {
       return Promise.resolve({ ok: true, json: async () => ({ status: 'success', data: mockUsers }) });
     });
 
-    render(<TeamManagementPage />)
+    render(<AuthProvider><TeamManagementPage /></AuthProvider>)
     await waitFor(() => screen.getAllByText('Agent Bob')[0]);
 
     const reactivateButtons = screen.getAllByTitle('Reactivate User');
@@ -177,7 +187,7 @@ describe('Admin Team Management Page', () => {
   })
 
   it('does not show a deactivate/reactivate control for the current user', async () => {
-    render(<TeamManagementPage />)
+    render(<AuthProvider><TeamManagementPage /></AuthProvider>)
     await waitFor(() => screen.getAllByText('Admin User')[0]);
 
     // Admin User is is_current_user: true in the fixture.
@@ -200,7 +210,7 @@ describe('Admin Team Management Page', () => {
       return Promise.resolve({ ok: true, json: async () => ({ status: 'success', data: mockUsers }) });
     });
 
-    render(<TeamManagementPage />)
+    render(<AuthProvider><TeamManagementPage /></AuthProvider>)
     await waitFor(() => screen.getAllByText('Admin User')[0]);
 
     fireEvent.click(screen.getByRole('button', { name: /Add Employee/i }))

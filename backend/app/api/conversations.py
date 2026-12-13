@@ -1,5 +1,6 @@
 from flask import Blueprint, jsonify, g, request
 from app.core.auth_middleware import require_role
+from app.core.audit import get_client_ip, log_audit_event
 from app.db.firebase import db
 from google.cloud.firestore_v1 import Query
 from app.services.search_index import search_index
@@ -117,6 +118,8 @@ def get_conversations():
             "is_blocked": conv.get("is_blocked", False) or conv.get("status") == "BLOCKED",
             "masked_id": cust.get("masked_id"),
             "whatsapp_name": cust.get("whatsapp_name"),
+            "country_code": cust.get("country_code"),
+            "country_name": cust.get("country_name"),
             "profile_photo_url": cust.get("profile_photo_url")
         })
 
@@ -180,7 +183,14 @@ def mark_read(conversation_id):
     if not conv_doc.exists:
         return jsonify({"status": "error", "message": "Conversation not found"}), 404
 
-    db.client.collection("conversations").document(conversation_id).update({"unread_count": 0})
+    WhatsAppService.mark_conversation_read(conversation_id)
+    log_audit_event(
+        user_id=g.current_user.get("id"),
+        action="CONVERSATION_MARKED_READ",
+        entity_type="CONVERSATION",
+        entity_id=conversation_id,
+        ip_address=get_client_ip(),
+    )
     return jsonify({"status": "success"}), 200
 
 @bp.route('/<conversation_id>/messages', methods=['POST'])
@@ -244,6 +254,14 @@ def send_message(conversation_id):
 
     msg = success
     ts = msg.get("timestamp")
+    log_audit_event(
+        user_id=g.current_user.get("id"),
+        action="MESSAGE_SENT",
+        entity_type="MESSAGE",
+        entity_id=msg.get("id"),
+        ip_address=get_client_ip(),
+        details={"conversation_id": conversation_id, "message_type": msg.get("message_type")},
+    )
     
     return jsonify({
         "status": "success",
@@ -328,6 +346,14 @@ def update_tags(conversation_id):
         return jsonify({"status": "error", "message": "Conversation not found"}), 404
 
     conv_ref.update({"tags": tags})
+    log_audit_event(
+        user_id=g.current_user.get("id"),
+        action="CONVERSATION_TAGS_UPDATED",
+        entity_type="CONVERSATION",
+        entity_id=conversation_id,
+        ip_address=get_client_ip(),
+        details={"tags": tags},
+    )
 
     return jsonify({
         "status": "success",
@@ -377,6 +403,14 @@ def assign_conversation(conversation_id):
         agent_name = None
 
     conv_ref.update({"assigned_agent_id": assigned_agent_id})
+    log_audit_event(
+        user_id=current_user_id,
+        action="CONVERSATION_ASSIGNED",
+        entity_type="CONVERSATION",
+        entity_id=conversation_id,
+        ip_address=get_client_ip(),
+        details={"assigned_agent_id": assigned_agent_id},
+    )
 
     from app.core.socket_events import socketio
     socketio.emit('conversation_assigned', {
@@ -412,6 +446,14 @@ def update_status(conversation_id):
 
     old_status = conv_doc.to_dict().get("status")
     conv_ref.update({"status": new_status})
+    log_audit_event(
+        user_id=g.current_user.get("id"),
+        action="CONVERSATION_STATUS_CHANGED",
+        entity_type="CONVERSATION",
+        entity_id=conversation_id,
+        ip_address=get_client_ip(),
+        details={"old_status": old_status, "new_status": new_status},
+    )
 
     if old_status == "RESOLVED" and new_status == "OPEN":
         # Check round robin
@@ -501,6 +543,14 @@ def send_template_message_endpoint(conversation_id):
 
     msg = success
     ts = msg.get("timestamp")
+    log_audit_event(
+        user_id=g.current_user.get("id"),
+        action="MESSAGE_SENT",
+        entity_type="MESSAGE",
+        entity_id=msg.get("id"),
+        ip_address=get_client_ip(),
+        details={"conversation_id": conversation_id, "message_type": msg.get("message_type")},
+    )
 
     return jsonify({
         "status": "success",
@@ -523,6 +573,13 @@ def block_conversation(conversation_id):
         success, err = WhatsAppService.block_customer(conversation_id, current_user_id)
         if not success:
             return jsonify({"status": "error", "message": err or "Failed to block customer"}), 400
+        log_audit_event(
+            user_id=current_user_id,
+            action="CUSTOMER_BLOCKED",
+            entity_type="CONVERSATION",
+            entity_id=conversation_id,
+            ip_address=get_client_ip(),
+        )
         return jsonify({"status": "success", "message": "Customer blocked successfully"}), 200
     except ConversationNotFoundError:
         return jsonify({"status": "error", "message": "Conversation not found"}), 404
@@ -539,6 +596,13 @@ def unblock_conversation(conversation_id):
         success, err = WhatsAppService.unblock_customer(conversation_id, current_user_id)
         if not success:
             return jsonify({"status": "error", "message": err or "Failed to unblock customer"}), 400
+        log_audit_event(
+            user_id=current_user_id,
+            action="CUSTOMER_UNBLOCKED",
+            entity_type="CONVERSATION",
+            entity_id=conversation_id,
+            ip_address=get_client_ip(),
+        )
         return jsonify({"status": "success", "message": "Customer unblocked successfully"}), 200
     except ConversationNotFoundError:
         return jsonify({"status": "error", "message": "Conversation not found"}), 404

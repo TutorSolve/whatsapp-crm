@@ -130,4 +130,67 @@ describe('useSocket Hook Edge Cases', () => {
     expect(() => result.current.off('x', jest.fn())).not.toThrow();
     expect(() => result.current.emit('x')).not.toThrow();
   });
+
+  it('disconnects socket and revokes session when refresh returns 401, but keeps retrying on 503', async () => {
+    const revokedListener = jest.fn();
+    window.addEventListener('crm:session-revoked', revokedListener);
+
+    global.fetch = jest.fn().mockResolvedValue({ ok: false, status: 503 }) as jest.Mock;
+    renderHook(() => useSocket());
+    const mockSocket = (io as jest.Mock).mock.results[0].value;
+    const connectErrorCallback = mockSocket.on.mock.calls.find((c: unknown[]) => c[0] === 'connect_error')[1];
+
+    await act(async () => {
+      connectErrorCallback(new Error('unauthorized'));
+    });
+    expect(mockSocket.disconnect).not.toHaveBeenCalled();
+    expect(revokedListener).not.toHaveBeenCalled();
+
+    (global.fetch as jest.Mock).mockResolvedValueOnce({ ok: false, status: 401 });
+    await act(async () => {
+      connectErrorCallback(new Error('unauthorized'));
+    });
+    expect(mockSocket.disconnect).toHaveBeenCalledTimes(1);
+    expect(revokedListener).toHaveBeenCalledTimes(1);
+
+    window.removeEventListener('crm:session-revoked', revokedListener);
+  });
+
+  it('ignores connect_error and in-flight refresh results after hook unmount', async () => {
+    const revokedListener = jest.fn();
+    window.addEventListener('crm:session-revoked', revokedListener);
+
+    let resolveRefresh!: (value: unknown) => void;
+    global.fetch = jest.fn(() => new Promise((resolve) => { resolveRefresh = resolve; })) as jest.Mock;
+
+    const { unmount } = renderHook(() => useSocket());
+    const mockSocket = (io as jest.Mock).mock.results[0].value;
+    const connectErrorCallback = mockSocket.on.mock.calls.find((c: unknown[]) => c[0] === 'connect_error')[1];
+
+    // First unmount, then a late aborted poll connect_error arrives -> must NOT fetch refresh
+    unmount();
+    act(() => {
+      connectErrorCallback(new Error('xhr poll error'));
+    });
+    expect(global.fetch).not.toHaveBeenCalled();
+
+    // Also verify if refresh started before unmount and settles 401 after unmount, no session-revoked fires
+    const second = renderHook(() => useSocket());
+    const secondSocket = (io as jest.Mock).mock.results[1].value;
+    const errorCalls = secondSocket.on.mock.calls.filter((c: unknown[]) => c[0] === 'connect_error');
+    const secondErrorCb = errorCalls[errorCalls.length - 1][1];
+
+    act(() => {
+      secondErrorCb(new Error('unauthorized'));
+    });
+    expect(global.fetch).toHaveBeenCalledTimes(1);
+
+    second.unmount();
+    await act(async () => {
+      resolveRefresh({ ok: false, status: 401 });
+    });
+    expect(revokedListener).not.toHaveBeenCalled();
+
+    window.removeEventListener('crm:session-revoked', revokedListener);
+  });
 });

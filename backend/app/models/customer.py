@@ -13,6 +13,8 @@ class Customer:
     masked_id: str
     id: str = field(default_factory=generate_uuid)
     whatsapp_name: Optional[str] = None
+    country_code: Optional[str] = None
+    country_name: Optional[str] = None
     profile_photo_url: Optional[str] = None
     about: Optional[str] = None
     external_crm_id: Optional[str] = None
@@ -29,6 +31,8 @@ class Customer:
             "real_phone_number_encrypted": self.real_phone_number_encrypted,
             "masked_id": self.masked_id,
             "whatsapp_name": self.whatsapp_name,
+            "country_code": self.country_code,
+            "country_name": self.country_name,
             "profile_photo_url": self.profile_photo_url,
             "about": self.about,
             "external_crm_id": self.external_crm_id,

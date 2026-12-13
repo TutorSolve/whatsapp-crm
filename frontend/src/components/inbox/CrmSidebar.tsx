@@ -14,6 +14,7 @@ interface CrmSidebarProps {
 }
 
 import { API_URL } from '@/lib/config';
+import { getCountryBadge } from '@/lib/country';
 
 interface MasterTag {
   id: string;
@@ -21,17 +22,11 @@ interface MasterTag {
   color_hex: string;
 }
 
-export default function CrmSidebar({ conversation, currentUser, onAddNote, onStatusChange, onTagsChange, onAssignChange }: CrmSidebarProps) {
-  const [copied, setCopied] = useState(false);
-  const [isAddingTag, setIsAddingTag] = useState(false);
-  const [localTags, setLocalTags] = useState<string[]>([]);
-  const [isUpdating, setIsUpdating] = useState(false);
+export default function CrmSidebar(props: CrmSidebarProps) {
   const [masterTags, setMasterTags] = useState<MasterTag[]>([]);
-  const [assignableUsers, setAssignableUsers] = useState<any[]>([]);
-  const [isAssigning, setIsAssigning] = useState(false);
-  const [showAssignDropdown, setShowAssignDropdown] = useState(false);
+  const [assignableUsers, setAssignableUsers] = useState<CurrentUser[]>([]);
 
-  React.useEffect(() => {
+  useEffect(() => {
     const fetchMasterTags = async () => {
       try {
         const res = await fetch(`${API_URL}/api/admin/tags`, { credentials: 'include' });
@@ -63,6 +58,30 @@ export default function CrmSidebar({ conversation, currentUser, onAddNote, onSta
     fetchMasterTags();
     fetchAssignableUsers();
   }, []);
+
+  return (
+    <ConversationSidebar
+      key={props.conversation?.id}
+      {...props}
+      masterTags={masterTags}
+      assignableUsers={assignableUsers}
+    />
+  );
+}
+
+function ConversationSidebar({
+  conversation, currentUser, onAddNote, onStatusChange, onTagsChange, onAssignChange,
+  masterTags, assignableUsers,
+}: CrmSidebarProps & { masterTags: MasterTag[]; assignableUsers: CurrentUser[] }) {
+  const [copied, setCopied] = useState(false);
+  const [isAddingTag, setIsAddingTag] = useState(false);
+  const [tagEdits, setTagEdits] = useState<{ source?: string[]; tags: string[] } | null>(null);
+  const conversationTags = conversation?.tags;
+  const localTags = tagEdits && tagEdits.source === conversationTags ? tagEdits.tags : conversationTags ?? [];
+  const [isUpdating, setIsUpdating] = useState(false);
+  const [isAssigning, setIsAssigning] = useState(false);
+  const [showAssignDropdown, setShowAssignDropdown] = useState(false);
+
   const [revealedNumber, setRevealedNumber] = useState<string | null>(null);
   const [isRevealing, setIsRevealing] = useState(false);
   const [revealError, setRevealError] = useState('');
@@ -73,29 +92,6 @@ export default function CrmSidebar({ conversation, currentUser, onAddNote, onSta
   const [blockError, setBlockError] = useState('');
   const [showBlockConfirm, setShowBlockConfirm] = useState(false);
   const [showUnblockConfirm, setShowUnblockConfirm] = useState(false);
-
-  // Sync localTags when conversation changes
-  React.useEffect(() => {
-    if (conversation?.tags) {
-      setLocalTags(conversation.tags);
-    } else {
-      setLocalTags([]);
-    }
-  }, [conversation]);
-
-  // A revealed real phone number must never survive a switch to a different
-  // conversation - otherwise it renders as if it belonged to the new customer.
-  React.useEffect(() => {
-    setRevealedNumber(null);
-    setIsRevealing(false);
-    setRevealError('');
-    setResolveError('');
-    setShowResolveConfirm(false);
-    setIsBlocking(false);
-    setBlockError('');
-    setShowBlockConfirm(false);
-    setShowUnblockConfirm(false);
-  }, [conversation?.id]);
 
   const handleAssign = async (agentId: string | null, agentName: string | null = null) => {
     if (!conversation) return;
@@ -130,7 +126,7 @@ export default function CrmSidebar({ conversation, currentUser, onAddNote, onSta
         body: JSON.stringify({ tags: updatedTags })
       });
       if (res.ok) {
-        setLocalTags(updatedTags);
+        setTagEdits({ source: conversationTags, tags: updatedTags });
         onTagsChange?.(conversation.id, updatedTags);
       }
     } catch (err) {
@@ -313,6 +309,15 @@ export default function CrmSidebar({ conversation, currentUser, onAddNote, onSta
                 {copied ? <Check size={14} className="text-[var(--color-status-success)]" /> : <Copy size={14} />}
               </button>
             </div>
+            {(() => {
+              const badge = getCountryBadge(conversation.country_code, conversation.country_name);
+              return badge ? (
+                <p className="mt-2 inline-flex items-center gap-1 text-xs font-medium text-emerald-700 bg-emerald-50 border border-emerald-200 px-2.5 py-0.5 rounded-full">
+                  {badge.flag ? <span>{badge.flag}</span> : null}
+                  <span>{badge.label}</span>
+                </p>
+              ) : null;
+            })()}
             {!revealedNumber && currentUser.role === 'ADMIN' && (
               <div className="mt-3">
                 <button

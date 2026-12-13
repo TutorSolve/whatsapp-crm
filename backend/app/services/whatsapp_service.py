@@ -6,6 +6,7 @@ from app.models.customer import Customer
 from app.models.conversation import Conversation
 from app.models.message import Message
 from app.core.config import WHATSAPP_ACCESS_TOKEN, WHATSAPP_PHONE_NUMBER_ID, WHATSAPP_BUSINESS_ACCOUNT_ID
+from app.core.phone_utils import extract_country_from_phone
 from app.core.security import encrypt_phone, decrypt_phone, hash_phone, generate_unique_masked_id
 from app.services.search_index import search_index
 from datetime import datetime, timezone, timedelta
@@ -418,12 +419,12 @@ class WhatsAppService:
             existing_cust_data = customer_snapshot.to_dict() if customer_exists else {}
 
             if customer_exists and existing_cust_data.get("is_blocked"):
-                return None, False, None, None
+                return None, False, None, None, None, None
 
             query = convs_ref.where("customer_id", "==", phone_hash_val).limit(1)
             results = list(query.stream(transaction=transaction))
             if results and results[0].to_dict().get("status") == "BLOCKED":
-                return None, False, None, None
+                return None, False, None, None, None, None
 
             new_masked_id = None
             if not customer_exists:
@@ -481,22 +482,32 @@ class WhatsAppService:
             if not customer_exists:
                 resolved_masked_id = new_masked_id
                 resolved_name = name
+                resolved_country_code, resolved_country_name = extract_country_from_phone(phone)
                 transaction.set(customer_ref, Customer(
                     id=phone_hash_val,
                     phone_hash=phone_hash_val,
                     real_phone_number_encrypted=encrypt_phone(phone),
                     whatsapp_name=name,
                     masked_id=resolved_masked_id,
+                    country_code=resolved_country_code,
+                    country_name=resolved_country_name,
                 ).to_dict())
             else:
                 resolved_masked_id = existing_cust_data.get("masked_id")
                 resolved_name = existing_cust_data.get("whatsapp_name")
+                resolved_country_code = existing_cust_data.get("country_code")
+                resolved_country_name = existing_cust_data.get("country_name")
+                updates = {}
                 if name and name != "Customer" and name != resolved_name:
                     resolved_name = name
-                    transaction.update(customer_ref, {
-                        "whatsapp_name": name,
-                        "updated_at": datetime.now(timezone.utc),
-                    })
+                    updates["whatsapp_name"] = name
+                if not resolved_country_name or not resolved_country_code:
+                    resolved_country_code, resolved_country_name = extract_country_from_phone(phone)
+                    updates["country_code"] = resolved_country_code
+                    updates["country_name"] = resolved_country_name
+                if updates:
+                    updates["updated_at"] = datetime.now(timezone.utc)
+                    transaction.update(customer_ref, updates)
 
             if not results:
                 assigned_agent_id = None
@@ -516,10 +527,10 @@ class WhatsAppService:
             elif needs_reopen:
                 transaction.update(convs_ref.document(conv_id), {"status": "OPEN"})
 
-            return conv_id, is_new_window, resolved_masked_id, resolved_name
+            return conv_id, is_new_window, resolved_masked_id, resolved_name, resolved_country_code, resolved_country_name
 
         transaction = db.client.transaction()
-        conversation_id, is_new_window, resolved_masked_id, resolved_name = get_or_create_customer_and_conversation(transaction)
+        conversation_id, is_new_window, resolved_masked_id, resolved_name, resolved_country_code, resolved_country_name = get_or_create_customer_and_conversation(transaction)
         if not conversation_id:
             logger.info("Dropping incoming message from blocked customer %s", phone_hash_val)
             return
@@ -593,7 +604,9 @@ class WhatsAppService:
         from app.core.socket_events import socketio
         socketio.emit('conversation_updated', {
             'conversation_id': conversation_id,
-            'whatsapp_window_expires_at': expires_at.isoformat()
+            'whatsapp_window_expires_at': expires_at.isoformat(),
+            'country_code': resolved_country_code,
+            'country_name': resolved_country_name,
         })
 
         socketio.emit('new_message', {
@@ -1171,4 +1184,50 @@ class WhatsAppService:
 
         logger.info("Successfully unblocked customer %s in conversation %s by %s", customer_id, conversation_id, actor_user_id)
         return True, None
+
+    @staticmethod
+    def mark_conversation_read(conversation_id: str) -> None:
+        """Reset CRM unread_count and send a best-effort Meta WhatsApp read receipt."""
+        from google.cloud.firestore_v1 import Query
+
+        db.client.collection("conversations").document(conversation_id).update({"unread_count": 0})
+
+        if (
+            not WHATSAPP_ACCESS_TOKEN
+            or WHATSAPP_ACCESS_TOKEN == "dummy_access_token"
+            or not WHATSAPP_PHONE_NUMBER_ID
+            or WHATSAPP_PHONE_NUMBER_ID == "dummy_phone_id"
+        ):
+            return
+
+        try:
+            inbound_docs = list(
+                db.client.collection("messages")
+                .where("conversation_id", "==", conversation_id)
+                .where("direction", "==", "INBOUND")
+                .order_by("timestamp", direction=Query.DESCENDING)
+                .limit(1)
+                .stream()
+            )
+            if not inbound_docs:
+                return
+
+            target_wamid = (inbound_docs[0].to_dict() or {}).get("meta_message_id")
+            if not target_wamid:
+                return
+
+            url = f"https://graph.facebook.com/v25.0/{WHATSAPP_PHONE_NUMBER_ID}/messages"
+            headers = {
+                "Authorization": f"Bearer {WHATSAPP_ACCESS_TOKEN}",
+                "Content-Type": "application/json",
+            }
+            payload = {
+                "messaging_product": "whatsapp",
+                "status": "read",
+                "message_id": target_wamid,
+            }
+            resp = requests.post(url, headers=headers, json=payload, timeout=5)
+            resp.raise_for_status()
+        except Exception as exc:
+            logger.warning("Best-effort Meta mark-read failed for %s: %s", conversation_id, exc)
 

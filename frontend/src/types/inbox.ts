@@ -8,6 +8,8 @@ export interface Conversation {
   assigned_agent_name?: string | null;
   masked_id: string;
   whatsapp_name: string | null;
+  country_code?: string | null;
+  country_name?: string | null;
   profile_photo_url: string | null;
   tags?: string[];
   whatsapp_window_expires_at?: string | null;

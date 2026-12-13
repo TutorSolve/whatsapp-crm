@@ -1,7 +1,9 @@
 import '@testing-library/jest-dom'
 import { render, screen, fireEvent, waitFor } from '@testing-library/react'
+import { AuthProvider } from '@/context/AuthContext';
+import { useQuickRepliesStore } from '@/store/quickRepliesStore';
 import { useRouter } from 'next/navigation'
-import QuickRepliesPage from '@/app/admin/quick-replies/page'
+import QuickRepliesPage from '@/app/(app)/admin/quick-replies/page'
 
 jest.mock('next/navigation', () => ({
   useRouter: jest.fn(),
@@ -18,6 +20,7 @@ describe('Quick Replies Page', () => {
   const mockPush = jest.fn();
 
   beforeEach(() => {
+    useQuickRepliesStore.setState(useQuickRepliesStore.getInitialState(), true);
     (useRouter as jest.Mock).mockReturnValue({ push: mockPush });
     global.fetch = jest.fn().mockImplementation((url: string, options) => {
       if (url.includes('/api/auth/me')) {
@@ -41,7 +44,7 @@ describe('Quick Replies Page', () => {
   });
 
   it('renders a delete button that is not hidden behind a hover-only state (broken on touch devices)', async () => {
-    render(<QuickRepliesPage />)
+    render(<AuthProvider><QuickRepliesPage /></AuthProvider>)
     await waitFor(() => screen.getByText('/hello'));
 
     const deleteButton = screen.getByTitle('Delete shortcut');
@@ -49,7 +52,7 @@ describe('Quick Replies Page', () => {
   });
 
   it('deletes a quick reply via a confirmation modal, not a native confirm()', async () => {
-    render(<QuickRepliesPage />)
+    render(<AuthProvider><QuickRepliesPage /></AuthProvider>)
     await waitFor(() => screen.getByText('/hello'));
 
     fireEvent.click(screen.getByTitle('Delete shortcut'));
@@ -65,7 +68,7 @@ describe('Quick Replies Page', () => {
   });
 
   it('cancels the delete confirmation without deleting', async () => {
-    render(<QuickRepliesPage />)
+    render(<AuthProvider><QuickRepliesPage /></AuthProvider>)
     await waitFor(() => screen.getByText('/hello'));
 
     fireEvent.click(screen.getByTitle('Delete shortcut'));
@@ -88,7 +91,7 @@ describe('Quick Replies Page', () => {
     });
     const alertSpy = jest.spyOn(window, 'alert').mockImplementation(() => {});
 
-    render(<QuickRepliesPage />)
+    render(<AuthProvider><QuickRepliesPage /></AuthProvider>)
     await waitFor(() => screen.getByText('/hello'));
 
     fireEvent.click(screen.getByTitle('Delete shortcut'));
@@ -101,7 +104,7 @@ describe('Quick Replies Page', () => {
   });
 
   it('opens Add Shortcut as an overlay modal, not an inline card', async () => {
-    const { container } = render(<QuickRepliesPage />)
+    const { container } = render(<AuthProvider><QuickRepliesPage /></AuthProvider>)
     await waitFor(() => screen.getByText('/hello'));
 
     expect(container.querySelector('.fixed.inset-0')).not.toBeInTheDocument();
@@ -113,7 +116,7 @@ describe('Quick Replies Page', () => {
   });
 
   it('closes the Add Shortcut modal on backdrop click but not on inside click, and clears the form', async () => {
-    const { container } = render(<QuickRepliesPage />)
+    const { container } = render(<AuthProvider><QuickRepliesPage /></AuthProvider>)
     await waitFor(() => screen.getByText('/hello'));
 
     fireEvent.click(screen.getByRole('button', { name: /Add Shortcut/i }));
@@ -144,7 +147,7 @@ describe('Quick Replies Page', () => {
     });
     const alertSpy = jest.spyOn(window, 'alert').mockImplementation(() => {});
 
-    render(<QuickRepliesPage />)
+    render(<AuthProvider><QuickRepliesPage /></AuthProvider>)
     await waitFor(() => screen.getByText('/hello'));
 
     fireEvent.click(screen.getByRole('button', { name: /Add Shortcut/i }));

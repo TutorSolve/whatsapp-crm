@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useSyncExternalStore } from 'react';
 import { createPortal } from 'react-dom';
 import { Button } from './Button';
 
@@ -10,6 +10,8 @@ interface ConfirmModalProps {
   onConfirm: () => void;
   onCancel: () => void;
 }
+
+const subscribeToMount = () => () => {};
 
 /**
  * The app's one destructive-confirmation pattern (extracted from Team
@@ -26,11 +28,7 @@ export function ConfirmModal({
   onConfirm,
   onCancel,
 }: ConfirmModalProps) {
-  const [mounted, setMounted] = useState(false);
-
-  useEffect(() => {
-    setMounted(true);
-  }, []);
+  const mounted = useSyncExternalStore(subscribeToMount, () => true, () => false);
 
   const modalContent = (
     <div

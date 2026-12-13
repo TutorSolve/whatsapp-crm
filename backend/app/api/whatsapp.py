@@ -1,5 +1,6 @@
+import hmac
 import logging
-from flask import Blueprint, request, Response, jsonify
+from flask import Blueprint, current_app, request, Response, jsonify
 from app.core.config import WHATSAPP_VERIFY_TOKEN, WHATSAPP_BUSINESS_ACCOUNT_ID
 from app.schemas.whatsapp import WebhookPayloadSchema
 from marshmallow import ValidationError
@@ -29,9 +30,16 @@ def webhook():
         return Response("Verification failed", status=403)
 
     if request.method == 'POST':
-        """
-        Meta Incoming Webhook Payload.
-        """
+        app_secret = current_app.config["WHATSAPP_APP_SECRET"]
+        if not app_secret:
+            logger.error("Cannot accept Meta webhooks without WHATSAPP_APP_SECRET")
+            return jsonify({"status": "error", "message": "Webhook unavailable"}), 503
+
+        digest = hmac.digest(app_secret.encode(), request.get_data(), "sha256").hex()
+        signature = request.headers.get("X-Hub-Signature-256", "").encode()
+        if not hmac.compare_digest(signature, f"sha256={digest}".encode()):
+            return jsonify({"status": "error", "message": "Invalid webhook signature"}), 403
+
         payload = request.get_json() or {}
         
         # 1. Validate strict JSON structure
@@ -94,6 +102,12 @@ def webhook():
                     meta_message_id = status_obj.get('id')
                     status = status_obj.get('status')
                     if meta_message_id and status:
+                        if str(status).lower() == "failed":
+                            logger.warning(
+                                "Meta webhook delivery failed for %s: %s",
+                                meta_message_id,
+                                status_obj.get("errors"),
+                            )
                         try:
                             WhatsAppService.process_status_update(meta_message_id, status)
                         except Exception:

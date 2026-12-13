@@ -1,7 +1,9 @@
 import '@testing-library/jest-dom'
 import { render, screen, waitFor, fireEvent } from '@testing-library/react'
+import { AuthProvider } from '@/context/AuthContext';
+import { useTemplatesStore } from '@/store/templatesStore';
 import { useRouter } from 'next/navigation'
-import TemplatesPage from '@/app/admin/templates/page'
+import TemplatesPage from '@/app/(app)/admin/templates/page'
 
 jest.mock('next/navigation', () => ({
   useRouter: jest.fn(),
@@ -17,6 +19,7 @@ const mockAgentUser = { id: '2', email: 'agent@test.com', full_name: 'Agent User
 
 describe('Admin Meta Templates Page', () => {
   beforeEach(() => {
+    useTemplatesStore.setState(useTemplatesStore.getInitialState(), true);
     (useRouter as jest.Mock).mockReturnValue({ push: jest.fn() });
   });
 
@@ -32,7 +35,7 @@ describe('Admin Meta Templates Page', () => {
       return Promise.resolve({ ok: true, json: async () => ({ status: 'success', data: mockTemplates }) });
     });
 
-    render(<TemplatesPage />)
+    render(<AuthProvider><TemplatesPage /></AuthProvider>)
 
     await waitFor(() => {
       expect(screen.getByText('hello_world')).toBeInTheDocument();
@@ -41,35 +44,23 @@ describe('Admin Meta Templates Page', () => {
     expect(screen.getByText('Hello there!')).toBeInTheDocument();
   });
 
-  it('adds a new template', async () => {
-    global.fetch = jest.fn().mockImplementation((url: string, opts?: RequestInit) => {
+  it('syncs templates from Meta and reloads the list', async () => {
+    let synced = false;
+    global.fetch = jest.fn().mockImplementation(async (url: string, opts?: RequestInit) => {
       if (url.includes('/api/auth/me')) {
-        return Promise.resolve({ ok: true, json: async () => ({ status: 'success', data: mockAdminUser }) });
+        return { ok: true, json: async () => ({ status: 'success', data: mockAdminUser }) };
       }
-      if (opts?.method === 'POST') {
-        return Promise.resolve({
-          ok: true,
-          json: async () => ({
-            status: 'success',
-            data: { id: 't2', template_name: 'order_update', meta_template_id: '1122334455', language_code: 'en_US', status: 'APPROVED', body: 'Your order shipped' }
-          })
-        });
+      if (url.endsWith('/meta-templates/sync') && opts?.method === 'POST') {
+        synced = true;
+        return { ok: true, json: async () => ({ status: 'success' }) };
       }
-      return Promise.resolve({ ok: true, json: async () => ({ status: 'success', data: [] }) });
+      return { ok: true, json: async () => ({ status: 'success', data: synced ? mockTemplates : [] }) };
     });
 
-    render(<TemplatesPage />)
-    await waitFor(() => screen.getByRole('button', { name: /add template/i }));
-
-    fireEvent.click(screen.getByRole('button', { name: /add template/i }));
-    fireEvent.change(screen.getByLabelText(/template name/i), { target: { value: 'order_update' } });
-    fireEvent.change(screen.getByLabelText(/language code/i), { target: { value: 'en_US' } });
-    fireEvent.change(screen.getByLabelText(/^body/i), { target: { value: 'Your order shipped' } });
-    fireEvent.click(screen.getByRole('button', { name: /save template/i }));
-
-    await waitFor(() => {
-      expect(screen.getByText('order_update')).toBeInTheDocument();
-    });
+    render(<AuthProvider><TemplatesPage /></AuthProvider>);
+    await screen.findByText('No templates yet');
+    fireEvent.click(screen.getByRole('button', { name: /sync from meta/i }));
+    expect(await screen.findByText('hello_world')).toBeInTheDocument();
   });
 
   it('deletes a template via confirmation', async () => {
@@ -83,10 +74,10 @@ describe('Admin Meta Templates Page', () => {
       return Promise.resolve({ ok: true, json: async () => ({ status: 'success', data: mockTemplates }) });
     });
 
-    render(<TemplatesPage />)
+    render(<AuthProvider><TemplatesPage /></AuthProvider>)
     await waitFor(() => screen.getByText('hello_world'));
 
-    fireEvent.click(screen.getByTitle('Delete template'));
+    fireEvent.click(screen.getByTitle('Hide template'));
     fireEvent.click(screen.getByRole('button', { name: /^Delete$/i }));
 
     await waitFor(() => {
@@ -94,7 +85,7 @@ describe('Admin Meta Templates Page', () => {
     });
   });
 
-  it('shows a not-authorized message for non-admin roles', async () => {
+  it('gives agents read-only access', async () => {
     global.fetch = jest.fn().mockImplementation((url: string) => {
       if (url.includes('/api/auth/me')) {
         return Promise.resolve({ ok: true, json: async () => ({ status: 'success', data: mockAgentUser }) });
@@ -102,10 +93,10 @@ describe('Admin Meta Templates Page', () => {
       return Promise.resolve({ ok: true, json: async () => ({ status: 'success', data: [] }) });
     });
 
-    render(<TemplatesPage />)
+    render(<AuthProvider><TemplatesPage /></AuthProvider>)
 
-    await waitFor(() => {
-      expect(screen.getByText(/only administrators/i)).toBeInTheDocument();
-    });
+    await screen.findByRole('heading', { name: 'Message Templates' });
+    expect(screen.queryByRole('button', { name: /sync/i })).not.toBeInTheDocument();
+    expect(screen.queryByTitle('Hide template')).not.toBeInTheDocument();
   });
 })

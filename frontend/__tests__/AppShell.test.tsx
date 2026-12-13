@@ -1,6 +1,7 @@
 import '@testing-library/jest-dom'
 import { render, screen, waitFor, fireEvent } from '@testing-library/react'
 import { useRouter } from 'next/navigation'
+import { AuthProvider, useAuth } from '@/context/AuthContext';
 import AppShell from '@/components/layout/AppShell'
 
 jest.mock('next/navigation', () => ({
@@ -8,11 +9,15 @@ jest.mock('next/navigation', () => ({
   usePathname: () => '/dashboard',
 }))
 
+function Greeting() {
+  return <div>Hello {useAuth().user?.full_name}</div>;
+}
+
 describe('AppShell', () => {
-  const mockPush = jest.fn();
+  const mockReplace = jest.fn();
 
   beforeEach(() => {
-    (useRouter as jest.Mock).mockReturnValue({ push: mockPush });
+    (useRouter as jest.Mock).mockReturnValue({ replace: mockReplace });
   });
 
   afterEach(() => {
@@ -21,15 +26,15 @@ describe('AppShell', () => {
 
   it('shows a loading state while verifying the session', () => {
     global.fetch = jest.fn(() => new Promise(() => {})) as jest.Mock;
-    render(<AppShell>{() => <div>Content</div>}</AppShell>);
+    render(<AuthProvider><AppShell><div>Content</div></AppShell></AuthProvider>);
     expect(screen.getByText(/Loading/i)).toBeInTheDocument();
   });
 
   it('redirects to login when session verification fails', async () => {
     global.fetch = jest.fn().mockResolvedValue({ ok: false, status: 401 }) as jest.Mock;
-    render(<AppShell>{() => <div>Content</div>}</AppShell>);
+    render(<AuthProvider><AppShell><div>Content</div></AppShell></AuthProvider>);
     await waitFor(() => {
-      expect(mockPush).toHaveBeenCalledWith('/login');
+      expect(mockReplace).toHaveBeenCalledWith('/login');
     });
   });
 
@@ -39,7 +44,7 @@ describe('AppShell', () => {
       json: async () => ({ status: 'success', data: { id: '1', email: 'agent@test.com', full_name: 'Ann Agent', role: 'AGENT' } })
     }) as jest.Mock;
 
-    render(<AppShell>{(user) => <div>Hello {user.full_name}</div>}</AppShell>);
+    render(<AuthProvider><AppShell><Greeting /></AppShell></AuthProvider>);
 
     await waitFor(() => {
       expect(screen.getByText('Hello Ann Agent')).toBeInTheDocument();
@@ -52,7 +57,7 @@ describe('AppShell', () => {
       json: async () => ({ status: 'success', data: { id: '1', email: 'agent@test.com', full_name: 'Ann Agent', role: 'AGENT' } })
     }) as jest.Mock;
 
-    render(<AppShell>{() => <div>Content</div>}</AppShell>);
+    render(<AuthProvider><AppShell><div>Content</div></AppShell></AuthProvider>);
 
     await waitFor(() => screen.getByText('Content'));
     expect(screen.queryByTitle('Team')).not.toBeInTheDocument();
@@ -65,24 +70,22 @@ describe('AppShell', () => {
       json: async () => ({ status: 'success', data: { id: '1', email: 'admin@test.com', full_name: 'Ada Admin', role: 'ADMIN' } })
     }) as jest.Mock;
 
-    render(<AppShell>{() => <div>Content</div>}</AppShell>);
+    render(<AuthProvider><AppShell><div>Content</div></AppShell></AuthProvider>);
 
     await waitFor(() => screen.getByText('Content'));
     expect(screen.getByTitle('Team')).toBeInTheDocument();
   });
 
-  it('does not show the Quick Replies nav link to managers (the page itself is admin-only)', async () => {
+  it('shows the Quick Replies nav link to managers', async () => {
     global.fetch = jest.fn().mockResolvedValue({
       ok: true,
       json: async () => ({ status: 'success', data: { id: '1', email: 'manager@test.com', full_name: 'Mo Manager', role: 'MANAGER' } })
     }) as jest.Mock;
 
-    render(<AppShell>{() => <div>Content</div>}</AppShell>);
+    render(<AuthProvider><AppShell><div>Content</div></AppShell></AuthProvider>);
 
     await waitFor(() => screen.getByText('Content'));
-    // admin/quick-replies/page.tsx only renders QuickRepliesContent for ADMIN,
-    // so showing this link to MANAGER would be a dead end.
-    expect(screen.queryByTitle('Quick Replies')).not.toBeInTheDocument();
+    expect(screen.getByTitle('Quick Replies')).toBeInTheDocument();
   });
 
   it('shows the Quick Replies nav link to admins', async () => {
@@ -91,7 +94,7 @@ describe('AppShell', () => {
       json: async () => ({ status: 'success', data: { id: '1', email: 'admin@test.com', full_name: 'Ada Admin', role: 'ADMIN' } })
     }) as jest.Mock;
 
-    render(<AppShell>{() => <div>Content</div>}</AppShell>);
+    render(<AuthProvider><AppShell><div>Content</div></AppShell></AuthProvider>);
 
     await waitFor(() => screen.getByText('Content'));
     expect(screen.getByTitle('Quick Replies')).toBeInTheDocument();
@@ -103,7 +106,7 @@ describe('AppShell', () => {
       json: async () => ({ status: 'success', data: { id: '1', email: 'admin@test.com', full_name: 'Ada Admin', role: 'ADMIN' } })
     }) as jest.Mock;
 
-    render(<AppShell>{() => <div>Content</div>}</AppShell>);
+    render(<AuthProvider><AppShell><div>Content</div></AppShell></AuthProvider>);
 
     await waitFor(() => screen.getByText('Content'));
     const link = screen.getByTitle('Quick Replies');
@@ -120,10 +123,10 @@ describe('AppShell', () => {
       json: async () => ({ status: 'success', data: { id: '1', email: 'admin@test.com', full_name: 'Ada Admin', role: 'ADMIN' } })
     }) as jest.Mock;
 
-    render(<AppShell>{() => <div>Content</div>}</AppShell>);
+    render(<AuthProvider><AppShell><div>Content</div></AppShell></AuthProvider>);
     await waitFor(() => screen.getByText('Content'));
 
-    const profileButton = screen.getByTitle('Ada Admin (ADMIN) - OFFLINE');
+    const profileButton = screen.getByRole('button', { name: /^Offline$/ });
     fireEvent.click(profileButton);
     expect(screen.getAllByRole('button', { name: /^Online$/i }).length).toBeGreaterThan(0);
 
@@ -140,10 +143,10 @@ describe('AppShell', () => {
       json: async () => ({ status: 'success', data: { id: '1', email: 'admin@test.com', full_name: 'Ada Admin', role: 'ADMIN' } })
     }) as jest.Mock;
 
-    render(<AppShell>{() => <div>Content</div>}</AppShell>);
+    render(<AuthProvider><AppShell><div>Content</div></AppShell></AuthProvider>);
     await waitFor(() => screen.getByText('Content'));
 
-    fireEvent.click(screen.getByTitle('Ada Admin (ADMIN) - OFFLINE'));
+    fireEvent.click(screen.getByRole('button', { name: /^Offline$/ }));
     const onlineButtons = screen.getAllByRole('button', { name: /^Online$/i });
 
     fireEvent.mouseDown(onlineButtons[0]);
@@ -159,22 +162,13 @@ describe('AppShell', () => {
       json: async () => ({ status: 'success', data: { id: '1', email: 'admin@test.com', full_name: 'Ada Admin', role: 'ADMIN' } })
     }) as jest.Mock;
 
-    render(<AppShell>{() => <div>Content</div>}</AppShell>);
+    render(<AuthProvider><AppShell><div>Content</div></AppShell></AuthProvider>);
     await waitFor(() => screen.getByText('Content'));
 
-    // Logout lives inside the profile status menu, which starts closed.
-    const profileButton = screen.getByTitle('Ada Admin (ADMIN) - OFFLINE');
-    fireEvent.click(profileButton);
-
-    // The Logout button has no title attribute (just visible text), and both
-    // the desktop and mobile status menus render once open (jsdom doesn't
-    // evaluate the Tailwind responsive "hidden" classes that pick between
-    // them at real viewport widths), so there are two matches here.
-    const logoutButtons = await screen.findAllByRole('button', { name: /logout/i });
-    fireEvent.click(logoutButtons[0]);
+    fireEvent.click(screen.getByTitle('Logout'));
 
     await waitFor(() => {
-      expect(mockPush).toHaveBeenCalledWith('/login');
+      expect(mockReplace).toHaveBeenCalledWith('/login');
     });
     expect(global.fetch).toHaveBeenCalledWith(
       expect.stringContaining('/api/auth/logout'),

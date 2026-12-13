@@ -1,6 +1,7 @@
 import React, { useEffect, useState, useRef } from 'react';
 import { MessageSquare, Send, AlertCircle, ChevronLeft, Paperclip, X, Zap, CheckCheck, FileText, Ban, Download, ExternalLink, Reply } from 'lucide-react';
 import { API_URL } from '@/lib/config';
+import { getCountryBadge } from '@/lib/country';
 import Linkify from '@/components/ui/Linkify';
 import MessageStatusTicks from '@/components/inbox/MessageStatusTicks';
 import type { Message, NewMessagePayload, Conversation } from '@/types/inbox';
@@ -121,13 +122,20 @@ export default function MessageThread({ conversationId, conversation, newMessage
   const [attachment, setAttachment] = useState<File | null>(null);
   const [attachmentError, setAttachmentError] = useState('');
   const fileInputRef = useRef<HTMLInputElement>(null);
-  const [isWindowClosed, setIsWindowClosed] = useState(false);
+  const [clock, setClock] = useState(Date.now);
   const [isTemplateMode, setIsTemplateMode] = useState(false);
-  const [timeRemainingLabel, setTimeRemainingLabel] = useState<string | null>(null);
   const [quickReplies, setQuickReplies] = useState<{ id: string, shortcut: string, message: string }[]>([]);
   const [templates, setTemplates] = useState<{ id: string, template_name: string, language_code?: string, body?: string }[]>([]);
-  const [selectedTemplate, setSelectedTemplate] = useState('');
-  const [templateParameters, setTemplateParameters] = useState<string[]>([]);
+  const [templateName, setTemplateName] = useState('');
+  const [parameterValues, setParameterValues] = useState<string[]>([]);
+  const selectedTemplate = templateName || templates[0]?.template_name || '';
+  const selectedBody = templates.find((template) => template.template_name === selectedTemplate)?.body;
+  const variableCount = new Set(selectedBody?.match(/\{\{\d+\}\}/g)).size;
+  const templateParameters = Array.from({ length: variableCount }, (_, index) => parameterValues[index] ?? '');
+  const expiry = conversation?.whatsapp_window_expires_at;
+  const remainingMs = expiry ? Date.parse(expiry) - clock : 0;
+  const isWindowClosed = Boolean(expiry) && !(remainingMs > 0);
+  const timeRemainingLabel = remainingMs > 0 ? formatTimeRemaining(remainingMs) : null;
   const [maximizedImage, setMaximizedImage] = useState<string | null>(null);
   const [replyingTo, setReplyingTo] = useState<Message | null>(null);
   const [highlightedMessageId, setHighlightedMessageId] = useState<string | null>(null);
@@ -176,26 +184,12 @@ export default function MessageThread({ conversationId, conversation, newMessage
   );
 
   useEffect(() => {
-    const template = templates.find(t => t.template_name === selectedTemplate);
-    if (template && template.body) {
-      const matches = template.body.match(/\{\{\d+\}\}/g) || [];
-      const uniqueVars = new Set(matches);
-      setTemplateParameters(Array.from({ length: uniqueVars.size }, () => ''));
-    } else {
-      setTemplateParameters([]);
-    }
-  }, [selectedTemplate, templates]);
-
-  useEffect(() => {
     const fetchTemplates = async () => {
       try {
         const res = await fetch(`${API_URL}/api/admin/meta-templates`, { credentials: 'include' });
         if (res.ok) {
           const body = await res.json();
           setTemplates(body.data);
-          if (body.data.length > 0) {
-            setSelectedTemplate((prev) => prev || body.data[0].template_name);
-          }
         }
       } catch (err) {
         console.error('Failed to fetch templates', err);
@@ -219,34 +213,16 @@ export default function MessageThread({ conversationId, conversation, newMessage
     fetchQuickReplies();
   }, []);
 
-  // Check window expiry
   useEffect(() => {
-    if (!conversation?.whatsapp_window_expires_at) {
-      setIsWindowClosed(false);
-      setTimeRemainingLabel(null);
-      return;
-    }
-
-    const checkExpiry = () => {
-      const expiresAt = new Date(conversation.whatsapp_window_expires_at as string);
-      if (Number.isNaN(expiresAt.getTime())) {
-        // Fail closed: an unparseable timestamp must not be treated as "window
-        // still open" (new Date() > Invalid Date is always false), or the
-        // 24-hour compliance rule would silently never lock the input.
-        console.error('Unparseable whatsapp_window_expires_at, treating window as closed:', conversation.whatsapp_window_expires_at);
-        setIsWindowClosed(true);
-        setTimeRemainingLabel(null);
-        return;
-      }
-      const msRemaining = expiresAt.getTime() - new Date().getTime();
-      setIsWindowClosed(msRemaining <= 0);
-      setTimeRemainingLabel(msRemaining > 0 ? formatTimeRemaining(msRemaining) : null);
+    if (!expiry) return;
+    const syncClock = () => setClock(Date.now());
+    const initialCheck = setTimeout(syncClock, 0);
+    const interval = setInterval(syncClock, 60_000);
+    return () => {
+      clearTimeout(initialCheck);
+      clearInterval(interval);
     };
-
-    checkExpiry();
-    const interval = setInterval(checkExpiry, 60000); // Check every minute
-    return () => clearInterval(interval);
-  }, [conversation?.whatsapp_window_expires_at]);
+  }, [expiry]);
 
   useEffect(() => {
     if (!conversationId) return;
@@ -561,6 +537,14 @@ export default function MessageThread({ conversationId, conversation, newMessage
                 {conversation.masked_id}
               </span>
             )}
+            {(() => {
+              const badge = getCountryBadge(conversation.country_code, conversation.country_name);
+              return badge ? (
+                <span className="shrink-0 text-xs font-medium px-2 py-0.5 rounded-md bg-emerald-50 text-emerald-700 border border-emerald-200">
+                  {badge.flag ? `${badge.flag} ` : ''}{badge.label}
+                </span>
+              ) : null;
+            })()}
           </div>
         ) : (
           <h3 className="font-semibold text-[var(--color-text-primary)] text-lg">Message History</h3>
@@ -896,7 +880,10 @@ export default function MessageThread({ conversationId, conversation, newMessage
                   <select
                     className="bg-[var(--color-bg-surface)] border border-[var(--color-border-subtle)] rounded px-1.5 py-1 text-xs sm:text-sm focus:outline-none focus:ring-1 focus:ring-emerald-500 w-full min-w-0 flex-1 truncate"
                     value={selectedTemplate}
-                    onChange={(e) => setSelectedTemplate(e.target.value)}
+                    onChange={(e) => {
+                      setTemplateName(e.target.value);
+                      setParameterValues([]);
+                    }}
                     disabled={templates.length === 0}
                   >
                     {templates.length === 0 ? (
@@ -929,7 +916,7 @@ export default function MessageThread({ conversationId, conversation, newMessage
                           onChange={(e) => {
                             const newParams = [...templateParameters];
                             newParams[idx] = e.target.value;
-                            setTemplateParameters(newParams);
+                            setParameterValues(newParams);
                           }}
                         />
                       </div>

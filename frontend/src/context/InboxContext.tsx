@@ -135,7 +135,13 @@ export function InboxProvider({ children }: { children: React.ReactNode }) {
   }, [fetchConversations, hasMore]);
 
   useEffect(() => {
-    fetchConversations();
+    let active = true;
+    queueMicrotask(() => {
+      if (active) void fetchConversations();
+    });
+    return () => {
+      active = false;
+    };
   }, [fetchConversations]);
 
   // Any new_message/conversation_updated events emitted while disconnected
@@ -197,14 +203,23 @@ export function InboxProvider({ children }: { children: React.ReactNode }) {
       }
     };
 
-    const onConversationUpdated = (payload: { conversation_id: string, whatsapp_window_expires_at?: string, status?: Conversation['status'], is_blocked?: boolean }) => {
+    const onConversationUpdated = (payload: {
+      conversation_id: string;
+      whatsapp_window_expires_at?: string;
+      status?: Conversation['status'];
+      is_blocked?: boolean;
+      country_code?: string | null;
+      country_name?: string | null;
+    }) => {
       setConversations(prev => prev.map(c => 
         c.id === payload.conversation_id 
           ? { 
               ...c, 
               ...(payload.whatsapp_window_expires_at !== undefined && { whatsapp_window_expires_at: payload.whatsapp_window_expires_at }),
               ...(payload.status !== undefined && { status: payload.status }),
-              ...(payload.is_blocked !== undefined && { is_blocked: payload.is_blocked })
+              ...(payload.is_blocked !== undefined && { is_blocked: payload.is_blocked }),
+              ...(payload.country_code !== undefined && { country_code: payload.country_code }),
+              ...(payload.country_name !== undefined && { country_name: payload.country_name }),
             }
           : c
       ));

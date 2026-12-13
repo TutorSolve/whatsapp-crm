@@ -18,17 +18,14 @@ const TIMEZONE_OPTIONS = getTimezoneOptions();
 function BusinessSettingsContent() {
   const { settings: storedSettings, isLoading, error: fetchError, fetch: fetchSettings, updateSettings } = useSettingsStore();
   // Local draft — edits are local until "Save Settings" is clicked
-  const [draft, setDraft] = useState<BusinessSettings | null>(null);
+  const [draftEdits, setDraft] = useState<BusinessSettings | null>(null);
   const [isSaving, setIsSaving] = useState(false);
   const [error, setError] = useState('');
   const [success, setSuccess] = useState('');
 
   useEffect(() => { fetchSettings(); }, [fetchSettings]);
 
-  // Sync store → local draft whenever the store data changes (initial load)
-  useEffect(() => {
-    if (storedSettings && !draft) setDraft(storedSettings);
-  }, [storedSettings, draft]);
+  const draft = draftEdits ?? storedSettings;
 
   const handleSave = async () => {
     if (!draft) return;

@@ -1,7 +1,9 @@
 import '@testing-library/jest-dom'
 import { render, screen, waitFor, fireEvent } from '@testing-library/react'
+import { AuthProvider } from '@/context/AuthContext';
+import { useSettingsStore } from '@/store/settingsStore';
 import { useRouter } from 'next/navigation'
-import BusinessSettingsPage from '@/app/admin/settings/page'
+import BusinessSettingsPage from '@/app/(app)/admin/settings/page'
 
 jest.mock('next/navigation', () => ({
   useRouter: jest.fn(),
@@ -22,6 +24,7 @@ const mockSettings = {
 
 describe('Admin Business Settings Page - Meta sync disclaimer', () => {
   beforeEach(() => {
+    useSettingsStore.setState(useSettingsStore.getInitialState(), true);
     (useRouter as jest.Mock).mockReturnValue({ push: jest.fn() });
   });
 
@@ -37,7 +40,7 @@ describe('Admin Business Settings Page - Meta sync disclaimer', () => {
       return Promise.resolve({ ok: true, json: async () => ({ status: 'success', data: mockSettings }) });
     });
 
-    render(<BusinessSettingsPage />)
+    render(<AuthProvider><BusinessSettingsPage /></AuthProvider>)
     await waitFor(() => expect(screen.getByDisplayValue('09:00')).toBeInTheDocument());
 
     expect(screen.getByText(/not synced with|does not sync with|separate from/i)).toBeInTheDocument();
@@ -47,6 +50,7 @@ describe('Admin Business Settings Page - Meta sync disclaimer', () => {
 
 describe('Admin Business Settings Page', () => {
   beforeEach(() => {
+    useSettingsStore.setState(useSettingsStore.getInitialState(), true);
     (useRouter as jest.Mock).mockReturnValue({ push: jest.fn() });
   });
 
@@ -62,7 +66,7 @@ describe('Admin Business Settings Page', () => {
       return Promise.resolve({ ok: true, json: async () => ({ status: 'success', data: mockSettings }) });
     });
 
-    render(<BusinessSettingsPage />)
+    render(<AuthProvider><BusinessSettingsPage /></AuthProvider>)
 
     await waitFor(() => {
       expect(screen.getByDisplayValue('09:00')).toBeInTheDocument();
@@ -81,7 +85,7 @@ describe('Admin Business Settings Page', () => {
       return Promise.resolve({ ok: true, json: async () => ({ status: 'success', data: mockSettings }) });
     });
 
-    render(<BusinessSettingsPage />)
+    render(<AuthProvider><BusinessSettingsPage /></AuthProvider>)
     await waitFor(() => expect(screen.getByLabelText(/timezone/i)).toBeInTheDocument());
 
     const select = screen.getByLabelText(/timezone/i);
@@ -102,7 +106,7 @@ describe('Admin Business Settings Page', () => {
       return Promise.resolve({ ok: true, json: async () => ({ status: 'success', data: { ...mockSettings, timezone: 'Some/Unlisted_Zone' } }) });
     });
 
-    render(<BusinessSettingsPage />)
+    render(<AuthProvider><BusinessSettingsPage /></AuthProvider>)
     await waitFor(() => expect(screen.getByLabelText(/timezone/i)).toBeInTheDocument());
 
     expect(screen.getByLabelText(/timezone/i)).toHaveValue('Some/Unlisted_Zone');
@@ -120,7 +124,7 @@ describe('Admin Business Settings Page', () => {
       return Promise.resolve({ ok: true, json: async () => ({ status: 'success', data: mockSettings }) });
     });
 
-    render(<BusinessSettingsPage />)
+    render(<AuthProvider><BusinessSettingsPage /></AuthProvider>)
     await waitFor(() => expect(screen.getByDisplayValue('Welcome!')).toBeInTheDocument());
 
     fireEvent.change(screen.getByLabelText(/first greeting message/i), { target: { value: 'Hey!' } });
@@ -147,7 +151,7 @@ describe('Admin Business Settings Page', () => {
       return Promise.resolve({ ok: true, json: async () => ({ status: 'success', data: mockSettings }) });
     });
 
-    render(<BusinessSettingsPage />)
+    render(<AuthProvider><BusinessSettingsPage /></AuthProvider>)
     await waitFor(() => expect(screen.getByRole('checkbox', { name: /round robin/i })).toBeChecked());
 
     fireEvent.click(screen.getByRole('checkbox', { name: /round robin/i }));
@@ -170,7 +174,7 @@ describe('Admin Business Settings Page', () => {
       return Promise.resolve({ ok: true, json: async () => ({ status: 'success', data: mockSettings }) });
     });
 
-    render(<BusinessSettingsPage />)
+    render(<AuthProvider><BusinessSettingsPage /></AuthProvider>)
 
     await waitFor(() => {
       expect(screen.getByText(/only administrators/i)).toBeInTheDocument();
@@ -188,7 +192,7 @@ describe('Admin Business Settings Page', () => {
       return Promise.resolve({ ok: true, json: async () => ({ status: 'success', data: mockSettings }) });
     });
 
-    render(<BusinessSettingsPage />)
+    render(<AuthProvider><BusinessSettingsPage /></AuthProvider>)
     await waitFor(() => expect(screen.getByDisplayValue('Welcome!')).toBeInTheDocument());
 
     fireEvent.click(screen.getByRole('button', { name: /save/i }));

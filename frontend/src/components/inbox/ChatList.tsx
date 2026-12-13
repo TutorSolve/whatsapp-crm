@@ -2,6 +2,7 @@ import React, { useState, useEffect, useRef, useCallback } from 'react';
 import { User, MessageCircle, Search, UserCheck } from 'lucide-react';
 import type { Conversation } from '@/types/inbox';
 import { useAuth } from '@/context/AuthContext';
+import { getCountryBadge } from '@/lib/country';
 
 interface ChatListProps {
   conversations: Conversation[];
@@ -218,6 +219,14 @@ export default function ChatList({ conversations, selectedId, onSelect, isSocket
                           {conv.masked_id}
                         </span>
                       )}
+                      {(() => {
+                        const badge = getCountryBadge(conv.country_code, conv.country_name);
+                        return badge ? (
+                          <span className="shrink-0 text-[10px] font-medium px-1.5 py-0.5 rounded bg-emerald-50 text-emerald-700 border border-emerald-200">
+                            {badge.flag ? `${badge.flag} ` : ''}{badge.label}
+                          </span>
+                        ) : null;
+                      })()}
                       {conv.status === 'BLOCKED' && (
                         <span className="shrink-0 text-[9px] font-extrabold uppercase px-1.5 py-0.5 rounded bg-red-100 text-red-700 border border-red-200">
                           Blocked

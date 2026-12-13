@@ -3,7 +3,8 @@
 import React, { useEffect, useRef, useState } from 'react';
 import Link from 'next/link';
 import { usePathname } from 'next/navigation';
-import { Inbox, Users, LogOut, MessageSquare, Circle, BarChart3, Zap, ShieldAlert, Settings, FileText, Tag as TagIcon, Menu, Volume2, VolumeX } from 'lucide-react';
+import { Inbox, Users, LogOut, Circle, BarChart3, Zap, ShieldAlert, Settings, FileText, Tag as TagIcon, Menu, Volume2, VolumeX } from 'lucide-react';
+import { BrandLogo } from '@/components/ui/BrandLogo';
 import type { CurrentUser } from '@/types/auth';
 import { useInbox } from '@/context/InboxContext';
 import { useAuth } from '@/context/AuthContext';
@@ -139,7 +140,10 @@ export default function AppShell({ children }: AppShellProps) {
         {/* Top Bar for Business Status & Agent Presence */}
         <header className="h-14 bg-white border-b border-gray-200 flex items-center justify-between px-4 shrink-0 shadow-sm z-50">
           <div className="flex items-center gap-3">
-            <h2 className="font-bold text-gray-800 text-lg hidden sm:block">TutorSolve CRM</h2>
+            <Link href="/dashboard" className="flex items-center gap-2.5" title="TutorSolve CRM">
+              <BrandLogo size={28} className="md:hidden" />
+              <h2 className="font-bold text-gray-800 text-lg hidden sm:block">TutorSolve CRM</h2>
+            </Link>
             {businessOpen !== null && (
               <div className={`flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-medium border ${
                 businessOpen 
@@ -213,10 +217,10 @@ export default function AppShell({ children }: AppShellProps) {
         {/* Desktop Logo */}
         <Link
           href="/dashboard"
-          className="hidden md:flex w-10 h-10 mb-4 bg-gradient-to-tr from-[var(--color-brand-primary)] to-[var(--color-brand-hover)] rounded-xl shadow-lg items-center justify-center text-white transition-transform hover:scale-105 active:scale-95"
-          title="WhatsApp CRM"
+          className="hidden md:flex w-10 h-10 mb-4 rounded-full items-center justify-center transition-transform hover:scale-105 active:scale-95"
+          title="TutorSolve CRM"
         >
-          <MessageSquare size={20} />
+          <BrandLogo size={40} />
         </Link>
 
         {/* Desktop Nav Items */}

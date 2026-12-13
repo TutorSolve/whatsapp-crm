@@ -1,8 +1,9 @@
 'use client';
 
-import React, { createContext, useContext, useEffect, useState } from 'react';
+import React, { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react';
 import { useRouter } from 'next/navigation';
 import { API_URL } from '@/lib/config';
+import { fetchWithTimeout, SESSION_REVOKED_EVENT } from '@/lib/sessionEvents';
 import type { CurrentUser } from '@/types/auth';
 
 interface AuthContextType {
@@ -15,35 +16,58 @@ interface AuthContextType {
 }
 
 const AuthContext = createContext<AuthContextType | undefined>(undefined);
+const VISIBILITY_RECHECK_MIN_MS = 5_000;
 
 export function AuthProvider({ children }: { children: React.ReactNode }) {
   const router = useRouter();
   const [user, setUser] = useState<CurrentUser | null>(null);
   const [isChecking, setIsChecking] = useState(true);
   const [agentStatus, setAgentStatus] = useState<'ONLINE' | 'BUSY' | 'OFFLINE'>('OFFLINE');
+  const lastVisibilityCheckRef = useRef(0);
+
+  const forceLocalLogout = useCallback(() => {
+    setUser(null);
+    setAgentStatus('OFFLINE');
+    setIsChecking(false);
+    router.replace('/login');
+  }, [router]);
 
   useEffect(() => {
+    window.addEventListener(SESSION_REVOKED_EVENT, forceLocalLogout);
+    return () => window.removeEventListener(SESSION_REVOKED_EVENT, forceLocalLogout);
+  }, [forceLocalLogout]);
+
+  useEffect(() => {
+    let active = true;
     const verifySession = async () => {
       try {
-        const res = await fetch(`${API_URL}/api/auth/me`, { credentials: 'include' });
+        const res = await fetchWithTimeout(fetch, `${API_URL}/api/auth/me`, { credentials: 'include' });
+        if (!active) return;
         if (!res.ok) {
-          router.push('/login');
+          forceLocalLogout();
           return;
         }
         const body = await res.json();
+        if (!active) return;
         setUser(body.data);
         if (body.data.agent_status) {
           setAgentStatus(body.data.agent_status);
         }
       } catch (err) {
+        if (!active) return;
         console.error('Failed to verify session', err);
-        router.push('/login');
+        forceLocalLogout();
       } finally {
-        setIsChecking(false);
+        if (active) {
+          setIsChecking(false);
+        }
       }
     };
     verifySession();
-  }, [router]);
+    return () => {
+      active = false;
+    };
+  }, [forceLocalLogout]);
 
   const handleLogout = async () => {
     try {
@@ -51,13 +75,29 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     } catch (err) {
       console.error('Logout failed', err);
     } finally {
-      router.push('/login');
+      forceLocalLogout();
     }
   };
 
   useEffect(() => {
     if (!user) return;
-    
+
+    const handleVisibilityChange = () => {
+      if (document.visibilityState !== 'visible') return;
+      const now = Date.now();
+      if (now - lastVisibilityCheckRef.current < VISIBILITY_RECHECK_MIN_MS) return;
+      lastVisibilityCheckRef.current = now;
+      fetchWithTimeout(fetch, `${API_URL}/api/auth/me`, { credentials: 'include' })
+        .then((res) => {
+          if (res.status === 401 || res.status === 403) {
+            forceLocalLogout();
+          }
+        })
+        .catch(() => undefined);
+    };
+
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+
     // Heartbeat every 5 minutes (300000 ms) to keep the agent online
     const heartbeatInterval = setInterval(async () => {
       try {
@@ -66,9 +106,12 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         console.error('Heartbeat failed', err);
       }
     }, 300000);
-    
-    return () => clearInterval(heartbeatInterval);
-  }, [user]);
+
+    return () => {
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+      clearInterval(heartbeatInterval);
+    };
+  }, [user, forceLocalLogout]);
 
   const handleUpdateStatus = async (newStatus: 'ONLINE' | 'BUSY' | 'OFFLINE') => {
     if (!user) return;

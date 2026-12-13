@@ -2,7 +2,8 @@
 
 import React, { useState } from 'react';
 import Link from 'next/link';
-import { MessageSquare, ArrowLeft } from 'lucide-react';
+import { ArrowLeft } from 'lucide-react';
+import { BrandLogo } from '@/components/ui/BrandLogo';
 import { API_URL } from '@/lib/config';
 import { Input } from '@/components/ui/Input';
 import { Button } from '@/components/ui/Button';
@@ -45,8 +46,8 @@ export default function ForgotPasswordPage() {
     <div className="min-h-screen flex items-center justify-center bg-[var(--color-bg-base)] px-4 sm:px-6 lg:px-8">
       <div className="max-w-md w-full space-y-8 bg-[var(--color-bg-surface)] p-6 sm:p-8 rounded-xl shadow-lg border border-[var(--color-border-subtle)] mx-4">
         <div className="flex flex-col items-center">
-          <div className="w-12 h-12 rounded-full bg-[var(--color-brand-primary)] flex items-center justify-center mb-4">
-            <MessageSquare className="text-white w-6 h-6" />
+          <div className="mb-4">
+            <BrandLogo size={56} />
           </div>
           <h1 className="text-2xl font-bold text-[var(--color-text-primary)] text-center tracking-tight">
             Reset your password
@@ -57,11 +58,17 @@ export default function ForgotPasswordPage() {
         </div>
 
         {submitted ? (
-          <div className="space-y-6">
+          <div className="space-y-4">
             <div className="p-3 text-sm text-[var(--color-text-primary)] bg-emerald-50 border border-emerald-200 rounded-md text-center space-y-1">
-              <p className="font-medium">If an account with that email exists, a reset link has been sent.</p>
+              <p className="font-medium">If an account with that email exists, a reset link and token have been sent.</p>
               <p className="text-xs text-[var(--color-text-secondary)]">Please check your inbox as well as your <strong>spam or junk folder</strong> if you don&apos;t see it within a few minutes.</p>
             </div>
+            <Link
+              href="/reset-password"
+              className="w-full inline-flex items-center justify-center px-4 py-2 text-sm font-medium rounded-md bg-[var(--color-brand-primary)] hover:bg-[var(--color-brand-hover)] text-white shadow-sm transition-colors"
+            >
+              Enter reset token
+            </Link>
             <Link
               href="/login"
               className="flex items-center justify-center gap-1 text-sm text-[var(--color-brand-primary)] hover:underline font-medium"
@@ -91,12 +98,20 @@ export default function ForgotPasswordPage() {
               Send reset link
             </Button>
 
-            <Link
-              href="/login"
-              className="flex items-center justify-center gap-1 text-sm text-[var(--color-brand-primary)] hover:underline font-medium"
-            >
-              <ArrowLeft size={16} /> Back to sign in
-            </Link>
+            <div className="flex flex-col items-center gap-2">
+              <Link
+                href="/reset-password"
+                className="text-sm text-[var(--color-brand-primary)] hover:underline font-medium"
+              >
+                Already have a reset token?
+              </Link>
+              <Link
+                href="/login"
+                className="flex items-center justify-center gap-1 text-sm text-[var(--color-text-secondary)] hover:underline font-medium"
+              >
+                <ArrowLeft size={16} /> Back to sign in
+              </Link>
+            </div>
           </form>
         )}
       </div>

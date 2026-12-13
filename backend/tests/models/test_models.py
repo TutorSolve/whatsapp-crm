@@ -20,6 +20,9 @@ def test_user_model(app, mock_db_client):
     saved_user = saved_user_doc.to_dict()
     assert saved_user["email"] == "jane@example.com"
     assert saved_user["role"] == "AGENT"
+    assert saved_user["fcm_tokens"] == []
+    assert saved_user["known_ips"] == []
+    assert saved_user["otp_exempt"] is False
 
 def test_customer_model(app, mock_db_client):
     from app.core.security import encrypt_phone, hash_phone

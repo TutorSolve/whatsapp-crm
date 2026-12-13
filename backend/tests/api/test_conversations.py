@@ -185,7 +185,7 @@ def test_get_conversations_resolves_same_agent_across_multiple_conversations(cli
     assert names == ["Busy Agent", "Busy Agent"]
 
 def test_manager_can_view_conversations(client, mock_db_client):
-    manager = User(email="manager@example.com", full_name="Manager", password_hash=hash_password("password"), role="MANAGER")
+    manager = User(email="manager@example.com", full_name="Manager", password_hash=hash_password("password"), role="MANAGER", known_ips=["127.0.0.1"])
     mock_db_client.collection("users").document(manager.id).set(manager.to_dict())
 
     client.post('/api/auth/login', json={"email": "manager@example.com", "password": "password"})
@@ -282,6 +282,114 @@ def test_mark_read_resets_unread_count(client, mock_db_client):
     response = client.patch(f'/api/conversations/{conv.id}/mark-read')
     assert response.status_code == 200
 
+    refreshed = mock_db_client.collection("conversations").document(conv.id).get().to_dict()
+    assert refreshed["unread_count"] == 0
+
+
+def test_mark_read_sends_meta_read_receipt_for_latest_inbound(client, mock_db_client, mocker):
+    from datetime import datetime, timezone, timedelta
+    c = Customer(
+        phone_hash=hash_phone("7778889900"),
+        real_phone_number_encrypted=encrypt_phone("7778889900"),
+        masked_id="MRK1001"
+    )
+    mock_db_client.collection("customers").document(c.id).set(c.to_dict())
+
+    conv = Conversation(customer_id=c.id, unread_count=2)
+    mock_db_client.collection("conversations").document(conv.id).set(conv.to_dict())
+
+    t0 = datetime.now(timezone.utc) - timedelta(minutes=5)
+    m_old = Message(
+        conversation_id=conv.id,
+        meta_message_id="wamid.in.old",
+        sender_type="CUSTOMER",
+        message_type="TEXT",
+        text_body="First",
+        direction="INBOUND",
+        delivery_status="DELIVERED",
+        timestamp=t0,
+    )
+    m_new = Message(
+        conversation_id=conv.id,
+        meta_message_id="wamid.in.latest",
+        sender_type="CUSTOMER",
+        message_type="TEXT",
+        text_body="Latest",
+        direction="INBOUND",
+        delivery_status="DELIVERED",
+        timestamp=t0 + timedelta(minutes=1),
+    )
+    m_out = Message(
+        conversation_id=conv.id,
+        meta_message_id="wamid.out.latest",
+        sender_type="AGENT",
+        message_type="TEXT",
+        text_body="Reply",
+        direction="OUTBOUND",
+        delivery_status="SENT",
+        timestamp=t0 + timedelta(minutes=2),
+    )
+    for m in (m_old, m_new, m_out):
+        mock_db_client.collection("messages").document(m.id).set(m.to_dict())
+
+    admin = User(email="markadmin@example.com", full_name="Admin", password_hash=hash_password("password"), role="ADMIN")
+    mock_db_client.collection("users").document(admin.id).set(admin.to_dict())
+    client.post('/api/auth/login', json={"email": "markadmin@example.com", "password": "password"})
+
+    mocker.patch("app.services.whatsapp_service.WHATSAPP_ACCESS_TOKEN", "real_token")
+    mocker.patch("app.services.whatsapp_service.WHATSAPP_PHONE_NUMBER_ID", "123456789")
+    mock_post = mocker.patch("app.services.whatsapp_service.requests.post")
+    mock_post.return_value.status_code = 200
+    mock_post.return_value.raise_for_status.return_value = None
+
+    response = client.patch(f'/api/conversations/{conv.id}/mark-read')
+    assert response.status_code == 200
+    mock_post.assert_called_once()
+    assert mock_post.call_args[1]["json"] == {
+        "messaging_product": "whatsapp",
+        "status": "read",
+        "message_id": "wamid.in.latest",
+    }
+    refreshed = mock_db_client.collection("conversations").document(conv.id).get().to_dict()
+    assert refreshed["unread_count"] == 0
+
+
+def test_mark_read_resets_unread_even_if_meta_read_receipt_fails(client, mock_db_client, mocker):
+    import requests as req_lib
+    c = Customer(
+        phone_hash=hash_phone("7778889901"),
+        real_phone_number_encrypted=encrypt_phone("7778889901"),
+        masked_id="MRK1002"
+    )
+    mock_db_client.collection("customers").document(c.id).set(c.to_dict())
+
+    conv = Conversation(customer_id=c.id, unread_count=1)
+    mock_db_client.collection("conversations").document(conv.id).set(conv.to_dict())
+
+    m_in = Message(
+        conversation_id=conv.id,
+        meta_message_id="wamid.dummy.fail",
+        sender_type="CUSTOMER",
+        message_type="TEXT",
+        text_body="Hi",
+        direction="INBOUND",
+        delivery_status="DELIVERED",
+    )
+    mock_db_client.collection("messages").document(m_in.id).set(m_in.to_dict())
+
+    admin = User(email="markadmin2@example.com", full_name="Admin", password_hash=hash_password("password"), role="ADMIN")
+    mock_db_client.collection("users").document(admin.id).set(admin.to_dict())
+    client.post('/api/auth/login', json={"email": "markadmin2@example.com", "password": "password"})
+
+    mocker.patch("app.services.whatsapp_service.WHATSAPP_ACCESS_TOKEN", "real_token")
+    mocker.patch("app.services.whatsapp_service.WHATSAPP_PHONE_NUMBER_ID", "123456789")
+    mocker.patch(
+        "app.services.whatsapp_service.requests.post",
+        side_effect=req_lib.exceptions.RequestException("dummy wamid rejected"),
+    )
+
+    response = client.patch(f'/api/conversations/{conv.id}/mark-read')
+    assert response.status_code == 200
     refreshed = mock_db_client.collection("conversations").document(conv.id).get().to_dict()
     assert refreshed["unread_count"] == 0
 
@@ -672,7 +780,7 @@ def test_send_quoted_reply_text_and_media_and_guardrails(client, mock_db_client,
     monkeypatch.setattr("app.services.whatsapp_service.WHATSAPP_PHONE_NUMBER_ID", "12345")
     mock_emit = mocker.patch("app.core.socket_events.socketio.emit")
 
-    agent = User(email="replyagent@test.com", full_name="Anita Agent", password_hash=hash_password("password"), role="AGENT")
+    agent = User(email="replyagent@test.com", full_name="Anita Agent", password_hash=hash_password("password"), role="AGENT", known_ips=["127.0.0.1"])
     mock_db_client.collection("users").document(agent.id).set(agent.to_dict())
 
     c = Customer(

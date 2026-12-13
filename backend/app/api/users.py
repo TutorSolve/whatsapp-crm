@@ -1,11 +1,13 @@
 from flask import Blueprint, request, jsonify, g
 from app.services.user_service import UserService
-from app.schemas.user import CreateUserSchema
+from app.schemas.user import CreateUserSchema, FcmTokenSchema
 from marshmallow import ValidationError
 from app.core.auth_middleware import require_role
+from app.core.audit import get_client_ip, log_audit_event
 
 bp = Blueprint('users', __name__, url_prefix='/api/users')
 create_user_schema = CreateUserSchema()
+fcm_token_schema = FcmTokenSchema()
 
 @bp.route('', methods=['POST', 'GET'])
 @require_role("ADMIN")
@@ -27,7 +29,15 @@ def handle_users():
         
         if error:
             return jsonify({"status": "error", "message": error}), 400
-            
+
+        log_audit_event(
+            user_id=g.current_user.get("id"),
+            action="USER_CREATED",
+            entity_type="USER",
+            entity_id=user_data.get("id"),
+            ip_address=get_client_ip(),
+            details={"email": user_data.get("email"), "role": user_data.get("role")},
+        )
         return jsonify({
             "status": "success",
             "message": "User created successfully",
@@ -60,6 +70,13 @@ def delete_user(user_id):
             return jsonify({"status": "error", "message": "User not found"}), 404
         return jsonify({"status": "error", "message": "Failed to delete user"}), 500
 
+    log_audit_event(
+        user_id=g.current_user.get("id"),
+        action="USER_DELETED",
+        entity_type="USER",
+        entity_id=user_id,
+        ip_address=get_client_ip(),
+    )
     return jsonify({"status": "success", "message": "User deleted successfully"}), 200
 
 @bp.route('/<user_id>/system-status', methods=['PATCH'])
@@ -82,10 +99,19 @@ def update_system_status(user_id):
         return jsonify({"status": "error", "message": "User not found"}), 404
 
     user_ref.update({"system_status": new_status})
+    log_audit_event(
+        user_id=g.current_user.get("id"),
+        action="USER_SYSTEM_STATUS_CHANGED",
+        entity_type="USER",
+        entity_id=user_id,
+        ip_address=get_client_ip(),
+        details={"system_status": new_status},
+    )
 
     if new_status == "INACTIVE":
-        # Unassign any active chats
-        from app.core.socket_events import socketio
+        # Unassign any active chats and forcibly disconnect live sockets
+        from app.core.socket_events import disconnect_user_sessions, socketio
+        disconnect_user_sessions(user_id)
         convs = list(db.client.collection("conversations")
             .where("assigned_agent_id", "==", user_id)
             .where("status", "in", ["OPEN", "PENDING"])
@@ -131,4 +157,36 @@ def update_status(user_id):
     })
 
     return jsonify({"status": "success", "message": f"Status updated to {new_status}"}), 200
+
+
+@bp.route('/fcm-token', methods=['POST'])
+@require_role("ADMIN", "MANAGER", "AGENT")
+def register_fcm_token():
+    try:
+        payload = fcm_token_schema.load(request.get_json(silent=True) or {})
+    except ValidationError as err:
+        return jsonify({"status": "error", "message": "Invalid input", "errors": err.messages}), 400
+
+    token = payload["fcm_token"].strip()
+    if not token:
+        return jsonify({"status": "error", "message": "Invalid input", "errors": {"fcm_token": ["Token cannot be blank"]}}), 400
+
+    UserService.register_fcm_token(g.current_user["id"], token)
+    return jsonify({"status": "success", "message": "FCM token registered"}), 200
+
+
+@bp.route('/<user_id>/known-ips', methods=['DELETE'])
+@require_role("ADMIN")
+def clear_user_known_ips(user_id):
+    if not UserService.clear_known_ips(user_id):
+        return jsonify({"status": "error", "message": "User not found"}), 404
+
+    log_audit_event(
+        user_id=g.current_user.get("id"),
+        action="KNOWN_IPS_CLEARED",
+        entity_type="USER",
+        entity_id=user_id,
+        ip_address=get_client_ip(),
+    )
+    return jsonify({"status": "success", "message": "Known IPs cleared"}), 200
 
