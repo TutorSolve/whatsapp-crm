@@ -969,4 +969,299 @@ def test_get_conversations_server_search_supports_cursor_pagination(client, mock
     assert missing_cursor.json["has_more"] is False
 
 
+def test_search_messages_finds_filename_and_text_without_exposing_phone_numbers(client, mock_db_client):
+    from datetime import datetime, timedelta, timezone
+
+    assert client.get('/api/conversations/search-messages?q=Assignment').status_code == 401
+
+    agent = User(
+        email="agent_search@example.com",
+        full_name="Search Agent",
+        password_hash=hash_password("password"),
+        role="AGENT",
+        known_ips=["127.0.0.1"],
+    )
+    mock_db_client.collection("users").document(agent.id).set(agent.to_dict())
+    client.post('/api/auth/login', json={"email": "agent_search@example.com", "password": "password"})
+
+    c1 = Customer(
+        phone_hash=hash_phone("919876500001"),
+        real_phone_number_encrypted=encrypt_phone("919876500001"),
+        masked_id="SRH1001",
+        whatsapp_name="Aarav Mehta",
+        country_code="IN",
+        country_name="India",
+    )
+    c2 = Customer(
+        phone_hash=hash_phone("14155550002"),
+        real_phone_number_encrypted=encrypt_phone("14155550002"),
+        masked_id="SRH1002",
+        whatsapp_name="Maya Lin",
+        country_code="US",
+        country_name="United States",
+    )
+    mock_db_client.collection("customers").document(c1.id).set(c1.to_dict())
+    mock_db_client.collection("customers").document(c2.id).set(c2.to_dict())
+
+    conv1 = Conversation(customer_id=c1.id, status="OPEN")
+    conv2 = Conversation(customer_id=c2.id, status="OPEN")
+    mock_db_client.collection("conversations").document(conv1.id).set(conv1.to_dict())
+    mock_db_client.collection("conversations").document(conv2.id).set(conv2.to_dict())
+
+    now = datetime.now(timezone.utc)
+    m_text = Message(
+        conversation_id=conv1.id,
+        sender_type="CUSTOMER",
+        message_type="TEXT",
+        direction="INBOUND",
+        delivery_status="DELIVERED",
+        text_body="I submitted Assignment 2 yesterday evening",
+        timestamp=now - timedelta(minutes=5),
+    )
+    m_file = Message(
+        conversation_id=conv2.id,
+        sender_type="AGENT",
+        sender_id=agent.id,
+        message_type="DOCUMENT",
+        direction="OUTBOUND",
+        delivery_status="SENT",
+        text_body="Attached worksheet",
+        media_filename="Assignment_2_Final.pdf",
+        timestamp=now - timedelta(minutes=10),
+    )
+    m_other = Message(
+        conversation_id=conv1.id,
+        sender_type="CUSTOMER",
+        message_type="TEXT",
+        direction="INBOUND",
+        delivery_status="DELIVERED",
+        text_body="Good morning!",
+        timestamp=now,
+    )
+    for m in (m_text, m_file, m_other):
+        mock_db_client.collection("messages").document(m.id).set(m.to_dict())
+
+    res = client.get('/api/conversations/search-messages?q=Assignment%202')
+    assert res.status_code == 200
+    hits = res.json["data"]
+    assert len(hits) == 2
+    # Filename match ranks ahead of body text match
+    assert hits[0]["message_id"] == m_file.id
+    assert hits[0]["masked_id"] == "SRH1002"
+    assert hits[0]["media_filename"] == "Assignment_2_Final.pdf"
+    assert hits[1]["message_id"] == m_text.id
+    assert hits[1]["whatsapp_name"] == "Aarav Mehta"
+    assert "Assignment 2" in hits[1]["snippet"]
+    # PII & internal index fields must never leak
+    raw_str = str(hits)
+    assert "919876500001" not in raw_str
+    assert "14155550002" not in raw_str
+    assert "search_tokens" not in raw_str
+
+    # Short 1-char query returns empty safely
+    short_res = client.get('/api/conversations/search-messages?q=a')
+    assert short_res.status_code == 200
+    assert short_res.json["data"] == []
+
+
+def test_get_messages_around_target_returns_centered_window(client, mock_db_client):
+    from datetime import datetime, timedelta, timezone
+
+    admin = User(email="admin_around@example.com", full_name="Admin", password_hash=hash_password("password"), role="ADMIN")
+    mock_db_client.collection("users").document(admin.id).set(admin.to_dict())
+    client.post('/api/auth/login', json={"email": "admin_around@example.com", "password": "password"})
+
+    cust = Customer(
+        phone_hash=hash_phone("919876500099"),
+        real_phone_number_encrypted=encrypt_phone("919876500099"),
+        masked_id="WIN1001",
+        whatsapp_name="Window Lead",
+    )
+    mock_db_client.collection("customers").document(cust.id).set(cust.to_dict())
+    conv = Conversation(customer_id=cust.id, status="OPEN")
+    mock_db_client.collection("conversations").document(conv.id).set(conv.to_dict())
+
+    base = datetime.now(timezone.utc) - timedelta(hours=2)
+    ids = []
+    for i in range(15):
+        m = Message(
+            conversation_id=conv.id,
+            sender_type="CUSTOMER",
+            message_type="TEXT",
+            direction="INBOUND",
+            delivery_status="DELIVERED",
+            text_body=f"Message #{i}",
+            timestamp=base + timedelta(minutes=i),
+        )
+        mock_db_client.collection("messages").document(m.id).set(m.to_dict())
+        ids.append(m.id)
+
+    res = client.get(f'/api/conversations/{conv.id}/messages?around={ids[3]}&limit=5')
+    assert res.status_code == 200
+    returned_ids = [item["id"] for item in res.json["data"]]
+    assert returned_ids == ids[1:6]
+    assert "search_tokens" not in str(res.json["data"])
+
+
+def test_assign_conversation_dispatches_fcm_push_for_target_agent(client, mock_db_client):
+    from unittest.mock import patch
+
+    admin = User(email="admin_fcm@example.com", full_name="Admin", password_hash=hash_password("password"), role="ADMIN")
+    agent = User(
+        email="agent_fcm@example.com",
+        full_name="Target Agent",
+        password_hash=hash_password("password"),
+        role="AGENT",
+        fcm_tokens=["target-fcm-tok"],
+    )
+    mock_db_client.collection("users").document(admin.id).set(admin.to_dict())
+    mock_db_client.collection("users").document(agent.id).set(agent.to_dict())
+    client.post('/api/auth/login', json={"email": "admin_fcm@example.com", "password": "password"})
+
+    cust = Customer(
+        phone_hash=hash_phone("919876500111"),
+        real_phone_number_encrypted=encrypt_phone("919876500111"),
+        masked_id="ASN1001",
+        whatsapp_name="Assigned Lead",
+    )
+    mock_db_client.collection("customers").document(cust.id).set(cust.to_dict())
+    conv = Conversation(customer_id=cust.id, status="OPEN")
+    mock_db_client.collection("conversations").document(conv.id).set(conv.to_dict())
+
+    with patch("app.services.fcm_service.FcmService.notify_chat_assigned") as mock_push:
+        res = client.patch(f'/api/conversations/{conv.id}/assign', json={"assigned_agent_id": agent.id})
+
+    assert res.status_code == 200
+    mock_push.assert_called_once_with(
+        conversation_id=conv.id,
+        assigned_agent_id=agent.id,
+        masked_id="ASN1001",
+        whatsapp_name="Assigned Lead",
+    )
+
+    # Self-claim must NOT trigger an FCM push to the same user
+    with patch("app.services.fcm_service.FcmService.notify_chat_assigned") as mock_self_push:
+        self_res = client.patch(f'/api/conversations/{conv.id}/assign', json={"assigned_agent_id": admin.id})
+    assert self_res.status_code == 200
+    mock_self_push.assert_not_called()
+
+
+def test_get_conversation_by_id_returns_masked_metadata_and_404_when_missing(client, mock_db_client):
+    admin = User(email="admin_single@example.com", full_name="Admin", password_hash=hash_password("password"), role="ADMIN")
+    mock_db_client.collection("users").document(admin.id).set(admin.to_dict())
+    client.post('/api/auth/login', json={"email": "admin_single@example.com", "password": "password"})
+
+    assert client.get('/api/conversations/nonexistent-conv').status_code == 404
+
+    cust = Customer(
+        phone_hash=hash_phone("919876500222"),
+        real_phone_number_encrypted=encrypt_phone("919876500222"),
+        masked_id="SGL1001",
+        whatsapp_name="Single Lead",
+        country_code="IN",
+        country_name="India",
+    )
+    mock_db_client.collection("customers").document(cust.id).set(cust.to_dict())
+    conv = Conversation(customer_id=cust.id, status="OPEN", assigned_agent_id=admin.id)
+    mock_db_client.collection("conversations").document(conv.id).set(conv.to_dict())
+
+    res = client.get(f'/api/conversations/{conv.id}')
+    assert res.status_code == 200
+    data = res.json["data"]
+    assert data["id"] == conv.id
+    assert data["masked_id"] == "SGL1001"
+    assert data["whatsapp_name"] == "Single Lead"
+    assert data["country_code"] == "IN"
+    assert data["assigned_agent_name"] == "Admin"
+    assert "919876500222" not in str(data)
+
+
+def test_search_messages_skips_orphaned_records_and_finds_internal_notes(client, mock_db_client):
+    admin = User(email="admin_note_srh@example.com", full_name="Admin", password_hash=hash_password("password"), role="ADMIN")
+    mock_db_client.collection("users").document(admin.id).set(admin.to_dict())
+    client.post('/api/auth/login', json={"email": "admin_note_srh@example.com", "password": "password"})
+
+    cust = Customer(
+        phone_hash=hash_phone("919876500333"),
+        real_phone_number_encrypted=encrypt_phone("919876500333"),
+        masked_id="NTE1001",
+        whatsapp_name="Note Lead",
+    )
+    mock_db_client.collection("customers").document(cust.id).set(cust.to_dict())
+    conv = Conversation(customer_id=cust.id, status="OPEN")
+    mock_db_client.collection("conversations").document(conv.id).set(conv.to_dict())
+
+    note = Message(
+        conversation_id=conv.id,
+        sender_type="INTERNAL_NOTE",
+        sender_id=admin.id,
+        message_type="TEXT",
+        direction=None,
+        delivery_status="DELIVERED",
+        text_body="Scholarship deadline Friday",
+    )
+    orphan = Message(
+        conversation_id="missing-conv-id",
+        sender_type="CUSTOMER",
+        message_type="TEXT",
+        direction="INBOUND",
+        delivery_status="DELIVERED",
+        text_body="Scholarship orphaned message",
+    )
+    mock_db_client.collection("messages").document(note.id).set(note.to_dict())
+    mock_db_client.collection("messages").document(orphan.id).set(orphan.to_dict())
+
+    res = client.get('/api/conversations/search-messages?q=Scholarship')
+    assert res.status_code == 200
+    assert [h["message_id"] for h in res.json["data"]] == [note.id]
+    assert res.json["data"][0]["sender_type"] == "INTERNAL_NOTE"
+
+
+def test_get_messages_around_always_includes_target_on_timestamp_ties(client, mock_db_client):
+    """Four messages sharing the exact same timestamp must never displace the requested target."""
+    from datetime import datetime, timezone
+
+    admin = User(
+        full_name="Tie Admin",
+        email="tieadmin@test.com",
+        password_hash=hash_password("pw"),
+        role="ADMIN",
+        system_status="ACTIVE",
+    )
+    mock_db_client.collection("users").document(admin.id).set(admin.to_dict())
+    client.post('/api/auth/login', json={"email": "tieadmin@test.com", "password": "pw"})
+
+    cust = Customer(
+        phone_hash=hash_phone("919876500444"),
+        real_phone_number_encrypted=encrypt_phone("919876500444"),
+        masked_id="TIE1001",
+        whatsapp_name="Tie Lead",
+    )
+    mock_db_client.collection("customers").document(cust.id).set(cust.to_dict())
+    conv = Conversation(customer_id=cust.id, status="OPEN")
+    mock_db_client.collection("conversations").document(conv.id).set(conv.to_dict())
+
+    same_ts = datetime(2026, 12, 20, 12, 0, 0, tzinfo=timezone.utc)
+    ids = ["m-tie-1", "m-tie-2", "m-tie-3", "m-tie-4"]
+    for mid in ids:
+        msg = Message(
+            id=mid,
+            conversation_id=conv.id,
+            sender_type="CUSTOMER",
+            message_type="TEXT",
+            direction="INBOUND",
+            delivery_status="DELIVERED",
+            text_body=f"Same timestamp {mid}",
+            timestamp=same_ts,
+        )
+        mock_db_client.collection("messages").document(mid).set(msg.to_dict())
+
+    res = client.get(f"/api/conversations/{conv.id}/messages?around=m-tie-3&limit=2")
+    assert res.status_code == 200
+    returned_ids = [m["id"] for m in res.json["data"]]
+    assert "m-tie-3" in returned_ids
+    assert len(returned_ids) <= 2
+    assert res.json["meta"]["windowed"] is True
+
+
 

@@ -43,3 +43,20 @@ export interface NewMessagePayload {
   conversation_id: string;
   message: Message;
 }
+
+export interface MessageSearchResult {
+  message_id: string;
+  conversation_id: string;
+  customer_id: string;
+  whatsapp_name: string | null;
+  masked_id: string | null;
+  country_code?: string | null;
+  country_name?: string | null;
+  message_type: string;
+  sender_type: string;
+  direction: 'INBOUND' | 'OUTBOUND' | null;
+  text_body: string | null;
+  media_filename?: string | null;
+  snippet: string;
+  timestamp: string | null;
+}

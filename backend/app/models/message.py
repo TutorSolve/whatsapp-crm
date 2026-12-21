@@ -2,6 +2,7 @@ from datetime import datetime, timezone
 import uuid
 from dataclasses import dataclass, field
 from typing import Optional
+from app.core.message_search import build_message_search_tokens
 
 def generate_uuid():
     return str(uuid.uuid4())
@@ -25,6 +26,11 @@ class Message:
     reply_to_message_id: Optional[str] = None
     reply_to_preview: Optional[dict] = None
     timestamp: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
+    search_tokens: list[str] = field(default_factory=list)
+
+    def __post_init__(self) -> None:
+        if not self.search_tokens:
+            self.search_tokens = build_message_search_tokens(self.text_body, self.media_filename)
 
     def to_dict(self):
         return {
@@ -42,5 +48,6 @@ class Message:
             "reply_to_preview": self.reply_to_preview,
             "direction": self.direction,
             "delivery_status": self.delivery_status,
-            "timestamp": self.timestamp
+            "timestamp": self.timestamp,
+            "search_tokens": self.search_tokens,
         }

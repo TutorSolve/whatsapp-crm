@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useRef, useCallback } from 'react';
-import { User, MessageCircle, Search, UserCheck } from 'lucide-react';
-import type { Conversation } from '@/types/inbox';
+import { User, MessageCircle, Search, UserCheck, FileText } from 'lucide-react';
+import type { Conversation, MessageSearchResult } from '@/types/inbox';
 import { useAuth } from '@/context/AuthContext';
 import { getCountryBadge } from '@/lib/country';
 
@@ -14,9 +14,12 @@ interface ChatListProps {
   hasMore?: boolean;
   fetchNextPage?: () => Promise<void>;
   onSearchChange?: (query: string) => void;
+  messageResults?: MessageSearchResult[];
+  isSearchingMessages?: boolean;
+  onSelectMessage?: (conversationId: string, messageId: string) => void;
 }
 
-export default function ChatList({ conversations, selectedId, onSelect, isSocketConnected, isLoading, isFetchingMore, hasMore, fetchNextPage, onSearchChange }: ChatListProps) {
+export default function ChatList({ conversations, selectedId, onSelect, isSocketConnected, isLoading, isFetchingMore, hasMore, fetchNextPage, onSearchChange, messageResults = [], isSearchingMessages = false, onSelectMessage }: ChatListProps) {
   const [searchQuery, setSearchQuery] = useState('');
   const [showUnreadOnly, setShowUnreadOnly] = useState(false);
   const [activeTagFilter, setActiveTagFilter] = useState<string | null>(null);
@@ -149,7 +152,7 @@ export default function ChatList({ conversations, selectedId, onSelect, isSocket
           <Search className="absolute left-3 top-1/2 -translate-y-1/2 text-[var(--color-text-muted)]" size={16} />
           <input
             type="text"
-            placeholder="Search leads..."
+            placeholder="Search leads, messages, or files..."
             value={searchQuery}
             onChange={(e) => setSearchQuery(e.target.value)}
             className="w-full pl-9 pr-4 py-2 bg-[var(--color-bg-surface)] border border-[var(--color-border-subtle)] rounded-xl text-sm focus:outline-none focus:ring-2 focus:ring-emerald-100 focus:border-[var(--color-border-focus)] transition-shadow shadow-sm"
@@ -193,6 +196,11 @@ export default function ChatList({ conversations, selectedId, onSelect, isSocket
           </div>
         ) : (
           <>
+            {searchQuery.trim().length >= 2 && (filteredConversations.length > 0 || messageResults.length > 0 || isSearchingMessages) && (
+              <div className="px-4 py-2 text-[11px] font-bold uppercase tracking-wider text-[var(--color-text-muted)] bg-[var(--color-bg-base)] border-b border-[var(--color-border-subtle)]">
+                Chats
+              </div>
+            )}
             {filteredConversations.map((conv) => (
               <div
                 key={conv.id}
@@ -273,7 +281,61 @@ export default function ChatList({ conversations, selectedId, onSelect, isSocket
                 </div>
               </div>
             ))}
-            {filteredConversations.length === 0 && (
+            {searchQuery.trim().length >= 2 && (isSearchingMessages || messageResults.length > 0) && (
+              <div>
+                <div className="px-4 py-2 text-[11px] font-bold uppercase tracking-wider text-[var(--color-text-muted)] bg-[var(--color-bg-base)] border-b border-[var(--color-border-subtle)]">
+                  Messages &amp; Files
+                </div>
+                {isSearchingMessages ? (
+                  <div className="px-4 py-3 text-xs text-[var(--color-text-secondary)]">
+                    Searching messages &amp; files...
+                  </div>
+                ) : (
+                  messageResults.map((hit) => (
+                    <div
+                      key={`${hit.conversation_id}:${hit.message_id}`}
+                      role="button"
+                      tabIndex={0}
+                      onClick={() => (onSelectMessage ? onSelectMessage(hit.conversation_id, hit.message_id) : onSelect(hit.conversation_id))}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter' || e.key === ' ') {
+                          e.preventDefault();
+                          if (onSelectMessage) {
+                            onSelectMessage(hit.conversation_id, hit.message_id);
+                          } else {
+                            onSelect(hit.conversation_id);
+                          }
+                        }
+                      }}
+                      className="p-4 py-3.5 cursor-pointer border-b border-[var(--color-border-subtle)] hover:bg-[var(--color-bg-base)] transition-colors flex items-start gap-3 focus:outline-none focus-visible:bg-[var(--color-bg-base)]"
+                    >
+                      <div className="w-9 h-9 rounded-full bg-slate-100 flex items-center justify-center text-[var(--color-text-secondary)] flex-shrink-0 mt-0.5">
+                        {hit.media_filename ? <FileText size={16} /> : <MessageCircle size={16} />}
+                      </div>
+                      <div className="flex-1 min-w-0">
+                        <div className="flex justify-between items-center gap-2 mb-0.5">
+                          <span className="font-bold text-sm truncate text-[var(--color-text-primary)] flex items-center gap-1.5 min-w-0">
+                            <span className="truncate">{hit.whatsapp_name || hit.masked_id || 'Customer'}</span>
+                            {hit.masked_id && (
+                              <span className="shrink-0 font-mono text-[10px] font-semibold px-1.5 py-0.5 rounded bg-slate-100 text-slate-600 border border-slate-200">
+                                {hit.masked_id}
+                              </span>
+                            )}
+                          </span>
+                          <span className="text-[10px] font-medium text-[var(--color-text-muted)] whitespace-nowrap">
+                            {formatTime(hit.timestamp)}
+                          </span>
+                        </div>
+                        <p className="text-xs text-[var(--color-text-secondary)] truncate">
+                          {hit.snippet || hit.media_filename || hit.text_body || hit.message_type}
+                        </p>
+                      </div>
+                    </div>
+                  ))
+                )}
+              </div>
+            )}
+            {filteredConversations.length === 0 && (searchQuery.trim().length < 2 || (!isSearchingMessages && messageResults.length === 0)) && (
               <div className="p-8 text-center text-[var(--color-text-secondary)] flex flex-col items-center justify-center h-full">
                 <MessageCircle className="mb-3 opacity-30 text-[var(--color-text-muted)]" size={48} />
                 <p className="font-medium text-[var(--color-text-secondary)]">No conversations found</p>

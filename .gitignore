@@ -34,3 +34,12 @@ backend/test_*.py
 backend/check_firestore.py
 backend/tests/__pycache__/
 frontend/.next/
+
+# AI coding assistant configs
+CLAUDE.md
+AGENTS.md
+GEMINI.md
+.claude/
+.agents/
+.cursor/
+.cursorrules

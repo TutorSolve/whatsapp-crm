@@ -1,13 +1,15 @@
 'use client';
 
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import Link from 'next/link';
 import { usePathname } from 'next/navigation';
 import { Inbox, Users, LogOut, Circle, BarChart3, Zap, ShieldAlert, Settings, FileText, Tag as TagIcon, Menu, Volume2, VolumeX } from 'lucide-react';
+import { API_URL } from '@/lib/config';
 import { BrandLogo } from '@/components/ui/BrandLogo';
 import type { CurrentUser } from '@/types/auth';
 import { useInbox } from '@/context/InboxContext';
 import { useAuth } from '@/context/AuthContext';
+import { useSocket } from '@/hooks/useSocket';
 import { notificationSound } from '@/utils/notificationSound';
 
 interface NavItem {
@@ -86,6 +88,49 @@ export default function AppShell({ children }: AppShellProps) {
   }, []);
 
   const [businessOpen, setBusinessOpen] = useState<boolean | null>(null);
+  const [pendingOtpCount, setPendingOtpCount] = useState(0);
+  const { on, off } = useSocket();
+
+  const fetchPendingOtpCount = useCallback(async () => {
+    if (user?.role !== 'ADMIN') return;
+    try {
+      const res = await fetch(`${API_URL}/api/admin/login-otps`, { credentials: 'include' });
+      if (res.ok) {
+        const data = await res.json().catch(() => null);
+        if (Array.isArray(data?.data)) {
+          setPendingOtpCount(data.data.length);
+        }
+      }
+    } catch {
+      // Non-fatal: sidebar badge best-effort
+    }
+  }, [user?.role]);
+
+  useEffect(() => {
+    if (user?.role !== 'ADMIN') return;
+    const initTimer = setTimeout(() => {
+      void fetchPendingOtpCount();
+    }, 0);
+    const onOtpChange = () => {
+      void fetchPendingOtpCount();
+    };
+    const onFocusOrVisible = () => {
+      if (typeof document === 'undefined' || document.visibilityState === 'visible') {
+        void fetchPendingOtpCount();
+      }
+    };
+    on('login_otp_requested', onOtpChange);
+    on('login_otp_updated', onOtpChange);
+    window.addEventListener('focus', onFocusOrVisible);
+    document.addEventListener('visibilitychange', onFocusOrVisible);
+    return () => {
+      clearTimeout(initTimer);
+      off('login_otp_requested', onOtpChange);
+      off('login_otp_updated', onOtpChange);
+      window.removeEventListener('focus', onFocusOrVisible);
+      document.removeEventListener('visibilitychange', onFocusOrVisible);
+    };
+  }, [user?.role, on, off, fetchPendingOtpCount]);
 
   useEffect(() => {
     if (user) {
@@ -229,6 +274,8 @@ export default function AppShell({ children }: AppShellProps) {
             const isActive = pathname?.startsWith(item.href);
             const Icon = item.icon;
             const isInbox = item.label === 'Inbox';
+            const isTeam = item.label === 'Team';
+            const badgeCount = isInbox ? totalUnreadCount : isTeam ? pendingOtpCount : 0;
             return (
               <Link
                 key={item.href}
@@ -243,9 +290,9 @@ export default function AppShell({ children }: AppShellProps) {
                 <div className={`p-2 rounded-xl flex items-center justify-center ${isActive ? 'bg-emerald-50' : 'bg-transparent'}`}>
                   <Icon size={20} className="w-5 h-5" />
                 </div>
-                {isInbox && totalUnreadCount > 0 && (
+                {badgeCount > 0 && (
                   <div className="absolute -top-1 -right-1 bg-red-500 text-white text-[10px] font-bold px-1.5 py-0.5 rounded-full shadow-sm animate-pulse-subtle">
-                    {totalUnreadCount > 99 ? '99+' : totalUnreadCount}
+                    {badgeCount > 99 ? '99+' : badgeCount}
                   </div>
                 )}
               </Link>
@@ -271,6 +318,8 @@ export default function AppShell({ children }: AppShellProps) {
             const isActive = pathname?.startsWith(item.href);
             const Icon = item.icon;
             const isInbox = item.label === 'Inbox';
+            const isTeam = item.label === 'Team';
+            const badgeCount = isInbox ? totalUnreadCount : isTeam ? pendingOtpCount : 0;
             return (
               <Link
                 key={item.href}
@@ -287,9 +336,9 @@ export default function AppShell({ children }: AppShellProps) {
                 </div>
                 <span className="text-[10px] font-semibold mt-0.5">{item.mobileLabel ?? item.label}</span>
                 
-                {isInbox && totalUnreadCount > 0 && (
+                {badgeCount > 0 && (
                   <div className="absolute top-1 right-2 bg-red-500 text-white text-[10px] font-bold px-1.5 py-0.5 rounded-full shadow-sm animate-pulse-subtle">
-                    {totalUnreadCount > 99 ? '99+' : totalUnreadCount}
+                    {badgeCount > 99 ? '99+' : badgeCount}
                   </div>
                 )}
               </Link>

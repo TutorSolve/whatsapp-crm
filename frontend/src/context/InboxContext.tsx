@@ -4,7 +4,7 @@ import React, { createContext, useContext, useEffect, useRef, useState, useCallb
 import { API_URL } from '@/lib/config';
 import { useSocket } from '@/hooks/useSocket';
 import { notificationSound } from '@/utils/notificationSound';
-import type { Conversation, NewMessagePayload } from '@/types/inbox';
+import type { Conversation, MessageSearchResult, NewMessagePayload } from '@/types/inbox';
 
 export interface MessageStatusUpdatePayload {
   conversation_id: string;
@@ -29,6 +29,12 @@ interface InboxContextType {
   setActiveConversationId: (id: string | null) => void;
   searchQuery: string;
   setSearchQuery: (query: string) => void;
+  messageSearchResults: MessageSearchResult[];
+  isSearchingMessages: boolean;
+  jumpTarget: { conversationId: string; messageId: string } | null;
+  jumpedConversation: Conversation | null;
+  jumpToMessage: (conversationId: string, messageId: string) => void;
+  clearJumpTarget: () => void;
 }
 
 const InboxContext = createContext<InboxContextType | undefined>(undefined);
@@ -45,11 +51,16 @@ export function InboxProvider({ children }: { children: React.ReactNode }) {
   const [hasMore, setHasMore] = useState(false);
   const [totalUnreadCount, setTotalUnreadCount] = useState(0);
   const [searchQuery, setSearchQueryState] = useState('');
+  const [messageSearchResults, setMessageSearchResults] = useState<MessageSearchResult[]>([]);
+  const [isSearchingMessages, setIsSearchingMessages] = useState(false);
+  const [jumpTarget, setJumpTarget] = useState<{ conversationId: string; messageId: string } | null>(null);
+  const [jumpedConversation, setJumpedConversation] = useState<Conversation | null>(null);
   const searchQueryRef = useRef('');
   const conversationsRef = useRef<Conversation[]>([]);
   const nextCursorRef = useRef<string | null>(null);
   const isFetchingRef = useRef(false);
   const fetchSeqRef = useRef(0);
+  const msgSearchSeqRef = useRef(0);
 
   useEffect(() => {
     conversationsRef.current = conversations;
@@ -121,11 +132,68 @@ export function InboxProvider({ children }: { children: React.ReactNode }) {
     }
   }, []);
 
+  const fetchMessageSearch = useCallback(async (rawQuery: string) => {
+    const trimmed = rawQuery.trim();
+    const seq = ++msgSearchSeqRef.current;
+    if (trimmed.length < 2) {
+      setMessageSearchResults([]);
+      setIsSearchingMessages(false);
+      return;
+    }
+
+    setIsSearchingMessages(true);
+    try {
+      const res = await fetch(
+        `${API_URL}/api/conversations/search-messages?q=${encodeURIComponent(trimmed)}&limit=20`,
+        { credentials: 'include' }
+      );
+      if (seq !== msgSearchSeqRef.current) return;
+      if (res.ok) {
+        const body = await res.json();
+        setMessageSearchResults(Array.isArray(body.data) ? body.data : []);
+      } else {
+        setMessageSearchResults([]);
+      }
+    } catch (err) {
+      if (seq !== msgSearchSeqRef.current) return;
+      console.error('Failed to search messages', err);
+      setMessageSearchResults([]);
+    } finally {
+      if (seq === msgSearchSeqRef.current) {
+        setIsSearchingMessages(false);
+      }
+    }
+  }, []);
+
   const setSearchQuery = useCallback((query: string) => {
     searchQueryRef.current = query;
     setSearchQueryState(query);
     fetchConversations(true, undefined, query);
-  }, [fetchConversations]);
+    void fetchMessageSearch(query);
+  }, [fetchConversations, fetchMessageSearch]);
+
+  const jumpToMessage = useCallback((conversationId: string, messageId: string) => {
+    activeConversationIdRef.current = conversationId;
+    setActiveConversationId(conversationId);
+    setJumpTarget({ conversationId, messageId });
+    const existing = conversationsRef.current.find((c) => c.id === conversationId);
+    if (existing) {
+      setJumpedConversation(existing);
+      return;
+    }
+    fetch(`${API_URL}/api/conversations/${encodeURIComponent(conversationId)}`, { credentials: 'include' })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((body) => {
+        if (body?.data && activeConversationIdRef.current === conversationId) {
+          setJumpedConversation(body.data);
+        }
+      })
+      .catch((err) => console.error('Failed to hydrate jumped conversation', err));
+  }, []);
+
+  const clearJumpTarget = useCallback(() => {
+    setJumpTarget(null);
+  }, []);
 
   const fetchNextPage = useCallback(async () => {
     const cursor = nextCursorRef.current;
@@ -268,6 +336,12 @@ export function InboxProvider({ children }: { children: React.ReactNode }) {
       setActiveConversationId,
       searchQuery,
       setSearchQuery,
+      messageSearchResults,
+      isSearchingMessages,
+      jumpTarget,
+      jumpedConversation,
+      jumpToMessage,
+      clearJumpTarget,
     }}>
       {children}
     </InboxContext.Provider>

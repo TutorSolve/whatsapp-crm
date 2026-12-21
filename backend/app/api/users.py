@@ -159,7 +159,7 @@ def update_status(user_id):
     return jsonify({"status": "success", "message": f"Status updated to {new_status}"}), 200
 
 
-@bp.route('/fcm-token', methods=['POST'])
+@bp.route('/fcm-token', methods=['POST', 'DELETE'])
 @require_role("ADMIN", "MANAGER", "AGENT")
 def register_fcm_token():
     try:
@@ -170,6 +170,10 @@ def register_fcm_token():
     token = payload["fcm_token"].strip()
     if not token:
         return jsonify({"status": "error", "message": "Invalid input", "errors": {"fcm_token": ["Token cannot be blank"]}}), 400
+
+    if request.method == 'DELETE':
+        UserService.remove_fcm_token(g.current_user["id"], token)
+        return jsonify({"status": "success", "message": "FCM token removed"}), 200
 
     UserService.register_fcm_token(g.current_user["id"], token)
     return jsonify({"status": "success", "message": "FCM token registered"}), 200
