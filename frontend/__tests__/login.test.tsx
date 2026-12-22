@@ -13,6 +13,7 @@ describe('Login Page', () => {
   beforeEach(() => {
     global.fetch = jest.fn();
     (useRouter as jest.Mock).mockReturnValue({ push: mockPush });
+    window.sessionStorage.clear();
   });
 
   afterEach(() => {
@@ -257,5 +258,49 @@ describe('Login Page', () => {
       expect(screen.getByRole('heading', { level: 1 })).toHaveTextContent('Sign in to your account');
     });
     jest.useRealTimers();
+  });
+
+  it('restores unexpired pending OTP screen from sessionStorage after page refresh', async () => {
+    window.sessionStorage.setItem(
+      'tutorsolve_pending_otp',
+      JSON.stringify({
+        otp_session_id: 'sess-refresh-1',
+        approval_secret: 'sec-refresh-1',
+        ip_address: '203.0.113.99',
+        expires_in_seconds: 600,
+        expires_at: Date.now() + 5 * 60 * 1000,
+      })
+    );
+
+    render(<LoginPage />);
+
+    await waitFor(() => {
+      expect(screen.getByText(/New IP Verification/i)).toBeInTheDocument();
+      expect(screen.getByText('203.0.113.99')).toBeInTheDocument();
+    });
+    expect(global.fetch).not.toHaveBeenCalledWith(
+      expect.stringContaining('/api/auth/cancel-login-otp'),
+      expect.anything()
+    );
+  });
+
+  it('clears expired pending OTP from sessionStorage and shows sign-in form', async () => {
+    window.sessionStorage.setItem(
+      'tutorsolve_pending_otp',
+      JSON.stringify({
+        otp_session_id: 'sess-expired-1',
+        approval_secret: 'sec-expired-1',
+        ip_address: '203.0.113.98',
+        expires_in_seconds: 600,
+        expires_at: Date.now() - 1000,
+      })
+    );
+
+    render(<LoginPage />);
+
+    await waitFor(() => {
+      expect(screen.getByLabelText(/Email/i)).toBeInTheDocument();
+    });
+    expect(window.sessionStorage.getItem('tutorsolve_pending_otp')).toBeNull();
   });
 })

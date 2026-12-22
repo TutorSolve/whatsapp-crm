@@ -1,6 +1,11 @@
 from flask import Blueprint, jsonify, g, request
 from app.core.auth_middleware import require_role
 from app.core.audit import get_client_ip, log_audit_event
+from app.core.message_search import (
+    build_message_snippet,
+    extract_anchor_token,
+    matches_message_query,
+)
 from app.db.firebase import db
 from google.cloud.firestore_v1 import Query
 from app.services.search_index import search_index
@@ -17,6 +22,42 @@ def _sort_ts_value(dt) -> float:
     if hasattr(dt, "timestamp"):
         return dt.timestamp()
     return 0.0
+
+
+def _serialize_conversation(conv_doc, agent_name_cache: dict[str, str | None]) -> dict:
+    conv = conv_doc.to_dict() or {}
+    cust_id = conv.get("customer_id")
+    cust_doc = db.client.collection("customers").document(cust_id).get() if cust_id else None
+    cust = (cust_doc.to_dict() or {}) if cust_doc and cust_doc.exists else {}
+
+    last_message_at = conv.get("last_message_at")
+    expires_at = conv.get("whatsapp_window_expires_at")
+
+    assigned_agent_id = conv.get("assigned_agent_id")
+    assigned_agent_name = None
+    if assigned_agent_id:
+        if assigned_agent_id not in agent_name_cache:
+            agent_doc = db.client.collection("users").document(assigned_agent_id).get()
+            agent_name_cache[assigned_agent_id] = (agent_doc.to_dict() or {}).get("full_name") if agent_doc.exists else None
+        assigned_agent_name = agent_name_cache[assigned_agent_id]
+
+    return {
+        "id": conv.get("id") or conv_doc.id,
+        "status": conv.get("status"),
+        "tags": conv.get("tags", []),
+        "whatsapp_window_expires_at": expires_at.isoformat() if hasattr(expires_at, "isoformat") else str(expires_at) if expires_at else None,
+        "unread_count": conv.get("unread_count", 0),
+        "last_message_preview": conv.get("last_message_preview"),
+        "last_message_at": last_message_at.isoformat() if hasattr(last_message_at, "isoformat") else str(last_message_at) if last_message_at else None,
+        "assigned_agent_id": assigned_agent_id,
+        "assigned_agent_name": assigned_agent_name,
+        "is_blocked": conv.get("is_blocked", False) or conv.get("status") == "BLOCKED",
+        "masked_id": cust.get("masked_id"),
+        "whatsapp_name": cust.get("whatsapp_name"),
+        "country_code": cust.get("country_code"),
+        "country_name": cust.get("country_name"),
+        "profile_photo_url": cust.get("profile_photo_url"),
+    }
 
 
 def _count_unread_conversations(convs_ref) -> int:
@@ -87,47 +128,27 @@ def get_conversations():
     # -- resolve each agent id's name at most once per request rather than on
     # every conversation.
     agent_name_cache: dict[str, str | None] = {}
-
-    conversations = []
-    for doc in docs:
-        conv = doc.to_dict()
-        cust_doc = db.client.collection("customers").document(conv.get("customer_id")).get()
-        cust = cust_doc.to_dict() if cust_doc.exists else {}
-
-        last_message_at = conv.get("last_message_at")
-        expires_at = conv.get("whatsapp_window_expires_at")
-
-        assigned_agent_id = conv.get("assigned_agent_id")
-        assigned_agent_name = None
-        if assigned_agent_id:
-            if assigned_agent_id not in agent_name_cache:
-                agent_doc = db.client.collection("users").document(assigned_agent_id).get()
-                agent_name_cache[assigned_agent_id] = agent_doc.to_dict().get("full_name") if agent_doc.exists else None
-            assigned_agent_name = agent_name_cache[assigned_agent_id]
-
-        conversations.append({
-            "id": conv.get("id"),
-            "status": conv.get("status"),
-            "tags": conv.get("tags", []),
-            "whatsapp_window_expires_at": expires_at.isoformat() if hasattr(expires_at, "isoformat") else str(expires_at) if expires_at else None,
-            "unread_count": conv.get("unread_count", 0),
-            "last_message_preview": conv.get("last_message_preview"),
-            "last_message_at": last_message_at.isoformat() if hasattr(last_message_at, "isoformat") else str(last_message_at) if last_message_at else None,
-            "assigned_agent_id": assigned_agent_id,
-            "assigned_agent_name": assigned_agent_name,
-            "is_blocked": conv.get("is_blocked", False) or conv.get("status") == "BLOCKED",
-            "masked_id": cust.get("masked_id"),
-            "whatsapp_name": cust.get("whatsapp_name"),
-            "country_code": cust.get("country_code"),
-            "country_name": cust.get("country_name"),
-            "profile_photo_url": cust.get("profile_photo_url")
-        })
+    conversations = [_serialize_conversation(doc, agent_name_cache) for doc in docs]
 
     return jsonify({
         "status": "success", 
         "data": conversations, 
         "has_more": has_more,
         "total_unread": _count_unread_conversations(convs_ref)
+    }), 200
+
+
+@bp.route('/<conversation_id>', methods=['GET'])
+@require_role('ADMIN', 'MANAGER', 'AGENT')
+def get_conversation(conversation_id):
+    """Fetch a single masked conversation record (used when jumping to older search hits)."""
+    conv_doc = db.client.collection("conversations").document(conversation_id).get()
+    if not conv_doc.exists:
+        return jsonify({"status": "error", "message": "Conversation not found"}), 404
+
+    return jsonify({
+        "status": "success",
+        "data": _serialize_conversation(conv_doc, {}),
     }), 200
 
 @bp.route('/<conversation_id>/messages', methods=['GET'])
@@ -139,8 +160,77 @@ def get_messages(conversation_id):
 
     conv_data = conv_doc.to_dict()
     
-    msgs_ref = db.client.collection("messages").where("conversation_id", "==", conversation_id).order_by("timestamp", direction=Query.ASCENDING)
-    messages = msgs_ref.stream()
+    msgs_col = db.client.collection("messages")
+    around_id = (request.args.get("around") or "").strip()
+    meta: dict | None = None
+    if around_id:
+        try:
+            window_limit = min(max(int(request.args.get("limit", 50)), 1), 200)
+        except (TypeError, ValueError):
+            return jsonify({"status": "error", "message": "Invalid limit parameter"}), 400
+
+        target_snap = msgs_col.document(around_id).get()
+        if not target_snap.exists:
+            found = list(msgs_col.where("id", "==", around_id).limit(1).stream())
+            target_snap = found[0] if found else None
+
+        target_data = target_snap.to_dict() if target_snap and target_snap.exists else None
+        target_ts = target_data.get("timestamp") if target_data and target_data.get("conversation_id") == conversation_id else None
+
+        if target_ts is not None:
+            half = window_limit // 2
+            after_limit = max(0, window_limit - 1 - half)
+
+            before_raw = list(
+                msgs_col.where("conversation_id", "==", conversation_id)
+                .where("timestamp", "<=", target_ts)
+                .order_by("timestamp", direction=Query.DESCENDING)
+                .limit(half + 2)
+                .stream()
+            )
+            after_raw = list(
+                msgs_col.where("conversation_id", "==", conversation_id)
+                .where("timestamp", ">=", target_ts)
+                .order_by("timestamp", direction=Query.ASCENDING)
+                .limit(after_limit + 2)
+                .stream()
+            )
+            before_candidates = [d for d in before_raw if d.id != target_snap.id]
+            has_more_before = len(before_candidates) > half
+            before_docs = list(reversed(before_candidates[:half]))
+            before_ids = {d.id for d in before_docs}
+
+            after_candidates = [
+                d for d in after_raw if d.id != target_snap.id and d.id not in before_ids
+            ]
+            has_more_after = len(after_candidates) > after_limit
+            after_docs = after_candidates[:after_limit]
+
+            # Always anchor the requested target message in the returned window
+            # so timestamp ties cannot displace it.
+            messages = before_docs + [target_snap] + after_docs
+        else:
+            latest_raw = list(
+                msgs_col.where("conversation_id", "==", conversation_id)
+                .order_by("timestamp", direction=Query.DESCENDING)
+                .limit(window_limit + 1)
+                .stream()
+            )
+            has_more_before = len(latest_raw) > window_limit
+            has_more_after = False
+            messages = list(reversed(latest_raw[:window_limit]))
+
+        meta = {
+            "windowed": True,
+            "has_more_before": has_more_before,
+            "has_more_after": has_more_after,
+        }
+    else:
+        messages = list(
+            msgs_col.where("conversation_id", "==", conversation_id)
+            .order_by("timestamp", direction=Query.ASCENDING)
+            .stream()
+        )
 
 
     agent_name_cache: dict[str, str | None] = {}
@@ -174,7 +264,102 @@ def get_messages(conversation_id):
             "sender_name": sender_name
         })
 
-    return jsonify({"status": "success", "data": msg_data}), 200
+    response_body: dict = {"status": "success", "data": msg_data}
+    if meta is not None:
+        response_body["meta"] = meta
+    return jsonify(response_body), 200
+
+
+@bp.route('/search-messages', methods=['GET'])
+@require_role('ADMIN', 'MANAGER', 'AGENT')
+def search_messages():
+    """Search across all conversations' message text and filenames via indexed search_tokens."""
+    query_text = (request.args.get('q') or '').strip()
+    try:
+        limit = min(max(int(request.args.get('limit', 20)), 1), 50)
+    except (TypeError, ValueError):
+        return jsonify({"status": "error", "message": "Invalid limit parameter"}), 400
+
+    anchor_token = extract_anchor_token(query_text)
+    if len(query_text) < 2 or not anchor_token:
+        return jsonify({"status": "success", "data": []}), 200
+
+    try:
+        candidates = list(
+            db.client.collection("messages")
+            .where("search_tokens", "array_contains", anchor_token)
+            .order_by("timestamp", direction=Query.DESCENDING)
+            .limit(200)
+            .stream()
+        )
+    except Exception:
+        candidates = list(
+            db.client.collection("messages")
+            .where("search_tokens", "array_contains", anchor_token)
+            .limit(200)
+            .stream()
+        )
+
+    ranked_hits: list[tuple[int, float, str, dict]] = []
+    for doc in candidates:
+        msg = doc.to_dict() or {}
+        msg_id = msg.get("id") or doc.id
+        matched, rank_tier = matches_message_query(
+            query_text,
+            msg.get("text_body"),
+            msg.get("media_filename"),
+        )
+        if not matched:
+            continue
+        ranked_hits.append((rank_tier, -_sort_ts_value(msg.get("timestamp")), msg_id, msg))
+
+    ranked_hits.sort(key=lambda item: (item[0], item[1], item[2]))
+    ranked_hits = ranked_hits[:limit]
+
+    conv_cache: dict[str, dict] = {}
+    cust_cache: dict[str, dict] = {}
+    results: list[dict] = []
+
+    for _, _, msg_id, msg in ranked_hits:
+        conv_id = msg.get("conversation_id")
+        if not conv_id:
+            continue
+        if conv_id not in conv_cache:
+            conv_doc = db.client.collection("conversations").document(conv_id).get()
+            conv_cache[conv_id] = (conv_doc.to_dict() or {}) if conv_doc.exists else {}
+        conv = conv_cache[conv_id]
+        customer_id = conv.get("customer_id")
+        if not customer_id:
+            continue
+
+        if customer_id not in cust_cache:
+            cust_doc = db.client.collection("customers").document(customer_id).get()
+            cust_cache[customer_id] = (cust_doc.to_dict() or {}) if cust_doc.exists else {}
+        cust = cust_cache[customer_id]
+
+        ts = msg.get("timestamp")
+        results.append({
+            "message_id": msg_id,
+            "conversation_id": conv_id,
+            "customer_id": customer_id,
+            "whatsapp_name": cust.get("whatsapp_name"),
+            "masked_id": cust.get("masked_id"),
+            "country_code": cust.get("country_code"),
+            "country_name": cust.get("country_name"),
+            "message_type": msg.get("message_type"),
+            "sender_type": msg.get("sender_type"),
+            "direction": msg.get("direction"),
+            "text_body": msg.get("text_body"),
+            "media_filename": msg.get("media_filename"),
+            "snippet": build_message_snippet(
+                query_text,
+                msg.get("text_body"),
+                msg.get("media_filename"),
+            ),
+            "timestamp": ts.isoformat() if hasattr(ts, "isoformat") else (str(ts) if ts else None),
+        })
+
+    return jsonify({"status": "success", "data": results}), 200
 
 @bp.route('/<conversation_id>/mark-read', methods=['PATCH'])
 @require_role('ADMIN', 'MANAGER', 'AGENT')
@@ -418,6 +603,18 @@ def assign_conversation(conversation_id):
         'assigned_agent_id': assigned_agent_id,
         'assigned_agent_name': agent_name
     })
+
+    if assigned_agent_id and assigned_agent_id != current_user_id:
+        cust_id = (conv_doc.to_dict() or {}).get("customer_id")
+        cust_doc = db.client.collection("customers").document(cust_id).get() if cust_id else None
+        cust_data = (cust_doc.to_dict() or {}) if cust_doc and cust_doc.exists else {}
+        from app.services.fcm_service import FcmService
+        FcmService.notify_chat_assigned(
+            conversation_id=conversation_id,
+            assigned_agent_id=assigned_agent_id,
+            masked_id=cust_data.get("masked_id") or "",
+            whatsapp_name=cust_data.get("whatsapp_name"),
+        )
 
     return jsonify({
         "status": "success",

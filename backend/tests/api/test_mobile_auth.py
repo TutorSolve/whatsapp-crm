@@ -134,6 +134,11 @@ def test_register_fcm_token_deduplicates_and_validates(client, mock_db_client, m
     updated = mock_db_client.collection("users").document(mobile_agent.id).get().to_dict()
     assert updated["fcm_tokens"] == ["existing-token", "fcm-new-123"]
 
+    del_res = client.delete("/api/users/fcm-token", headers=headers, json={"fcm_token": "fcm-new-123"})
+    assert del_res.status_code == 200
+    after_del = mock_db_client.collection("users").document(mobile_agent.id).get().to_dict()
+    assert after_del["fcm_tokens"] == ["existing-token"]
+
 
 def test_proxy_fix_reads_x_forwarded_for(app, client):
     @app.route("/_test_ip_probe")

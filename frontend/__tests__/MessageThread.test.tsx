@@ -428,4 +428,41 @@ describe('MessageThread Component', () => {
 
     expect(screen.getAllByText('yay', { selector: 'p' })).toHaveLength(1);
   });
+
+  it('auto-clears targetMessageId highlight even when onJumpHandled immediately clears targetMessageId', async () => {
+    jest.useFakeTimers();
+    try {
+      const rerenderRef: { current: (ui: React.ReactElement) => void } = {
+        current: () => {},
+      };
+      const handleJumpHandled = jest.fn(() => {
+        rerenderRef.current(
+          <MessageThread conversationId="conv_1" targetMessageId={null} onJumpHandled={handleJumpHandled} />
+        );
+      });
+
+      const rendered = render(
+        <MessageThread conversationId="conv_1" targetMessageId="1" onJumpHandled={handleJumpHandled} />
+      );
+      rerenderRef.current = rendered.rerender;
+
+      await waitFor(() => expect(screen.getByText('Hello')).toBeInTheDocument());
+
+      await act(async () => {
+        jest.advanceTimersByTime(10);
+      });
+
+      const bubble = screen.getByText('Hello').closest('div.rounded-xl');
+      expect(bubble).toHaveClass('ring-amber-400');
+      expect(handleJumpHandled).toHaveBeenCalled();
+
+      await act(async () => {
+        jest.advanceTimersByTime(1600);
+      });
+
+      expect(bubble).not.toHaveClass('ring-amber-400');
+    } finally {
+      jest.useRealTimers();
+    }
+  });
 });

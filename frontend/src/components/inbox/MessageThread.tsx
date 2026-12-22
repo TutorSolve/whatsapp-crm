@@ -20,6 +20,8 @@ interface MessageThreadProps {
   // (including existing tests) is unaffected.
   isNoteMode?: boolean;
   onNoteModeChange?: (value: boolean) => void;
+  targetMessageId?: string | null;
+  onJumpHandled?: () => void;
 }
 
 const NEAR_BOTTOM_THRESHOLD_PX = 150;
@@ -105,7 +107,7 @@ function getFileBadgeInfo(fileName?: string | null, mimeType?: string | null) {
   return { label: ext ? ext.toUpperCase().slice(0, 4) : 'FILE', color: 'bg-slate-500/15 text-slate-700 dark:text-slate-300 border-slate-300/40' };
 }
 
-export default function MessageThread({ conversationId, conversation, newMessage, messageStatusUpdate, onBack, isNoteMode: controlledNoteMode, onNoteModeChange }: MessageThreadProps) {
+export default function MessageThread({ conversationId, conversation, newMessage, messageStatusUpdate, onBack, isNoteMode: controlledNoteMode, onNoteModeChange, targetMessageId, onJumpHandled }: MessageThreadProps) {
   const { markAsRead, isConnected } = useInbox();
   const [messages, setMessages] = useState<Message[]>([]);
   const [inputText, setInputText] = useState('');
@@ -139,6 +141,7 @@ export default function MessageThread({ conversationId, conversation, newMessage
   const [maximizedImage, setMaximizedImage] = useState<string | null>(null);
   const [replyingTo, setReplyingTo] = useState<Message | null>(null);
   const [highlightedMessageId, setHighlightedMessageId] = useState<string | null>(null);
+  const [isWindowed, setIsWindowed] = useState(false);
   const messageRefs = useRef<Record<string, HTMLDivElement | null>>({});
 
   const getReplySenderLabel = (msg: Message) => {
@@ -162,9 +165,29 @@ export default function MessageThread({ conversationId, conversation, newMessage
     if (!el) return;
     el.scrollIntoView({ behavior: 'smooth', block: 'center' });
     setHighlightedMessageId(targetId);
-    setTimeout(() => {
-      setHighlightedMessageId((curr) => (curr === targetId ? null : curr));
-    }, 1600);
+  };
+
+  const handleReturnToLatest = async () => {
+    if (!conversationId) return;
+    setIsWindowed(false);
+    setHighlightedMessageId(null);
+    setIsLoadingMessages(true);
+    try {
+      const res = await fetch(`${API_URL}/api/conversations/${conversationId}/messages`, {
+        credentials: 'include',
+      });
+      if (res.ok) {
+        const body = await res.json();
+        setMessages(body.data);
+        requestAnimationFrame(() => {
+          endOfMessagesRef.current?.scrollIntoView({ behavior: 'smooth' });
+        });
+      }
+    } catch (err) {
+      console.error('Failed to reload latest messages', err);
+    } finally {
+      setIsLoadingMessages(false);
+    }
   };
 
   const renderReplyButton = (msg: Message) => (
@@ -224,18 +247,25 @@ export default function MessageThread({ conversationId, conversation, newMessage
     };
   }, [expiry]);
 
+  const lastFetchedConvRef = useRef<string | null>(null);
   useEffect(() => {
     if (!conversationId) return;
+    if (lastFetchedConvRef.current === conversationId && !targetMessageId) {
+      return;
+    }
+    lastFetchedConvRef.current = conversationId;
 
     const fetchMessages = async () => {
       setIsLoadingMessages(true);
       try {
-        const res = await fetch(`${API_URL}/api/conversations/${conversationId}/messages`, {
+        const aroundParam = targetMessageId ? `?around=${encodeURIComponent(targetMessageId)}&limit=50` : '';
+        const res = await fetch(`${API_URL}/api/conversations/${conversationId}/messages${aroundParam}`, {
           credentials: 'include'
         });
         if (res.ok) {
           const body = await res.json();
           setMessages(body.data);
+          setIsWindowed(Boolean(aroundParam && body?.meta?.windowed !== false));
         }
       } catch (err) {
         console.error('Failed to fetch messages', err);
@@ -245,7 +275,7 @@ export default function MessageThread({ conversationId, conversation, newMessage
     };
 
     fetchMessages();
-  }, [conversationId]);
+  }, [conversationId, targetMessageId]);
 
   // Refetch active thread messages if the socket reconnects after a drop,
   // since events emitted while disconnected are not replayed by the server.
@@ -324,7 +354,34 @@ export default function MessageThread({ conversationId, conversation, newMessage
     }
   }
 
+  useEffect(() => {
+    if (!highlightedMessageId) return;
+    const clearTimer = setTimeout(() => {
+      setHighlightedMessageId(null);
+    }, 1600);
+    return () => clearTimeout(clearTimer);
+  }, [highlightedMessageId]);
+
   const prevConversationIdRef = useRef<string | null | undefined>(undefined);
+  const skipBottomScrollForJumpRef = useRef(false);
+  useEffect(() => {
+    if (!targetMessageId || isLoadingMessages) return;
+    if (!messages.some((m) => m.id === targetMessageId)) return;
+
+    skipBottomScrollForJumpRef.current = true;
+    const el = messageRefs.current[targetMessageId];
+    if (el) {
+      el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    }
+    const showTimer = setTimeout(() => {
+      setHighlightedMessageId(targetMessageId);
+      onJumpHandled?.();
+    }, 0);
+    return () => {
+      clearTimeout(showTimer);
+    };
+  }, [targetMessageId, isLoadingMessages, messages, onJumpHandled]);
+
   useEffect(() => {
     // Only yank the view to the newest message if the agent was already near
     // the bottom, just switched conversations, or just sent a message themselves
@@ -332,11 +389,16 @@ export default function MessageThread({ conversationId, conversation, newMessage
     const switchedConversation = prevConversationIdRef.current !== conversationId;
     prevConversationIdRef.current = conversationId;
 
+    if (targetMessageId || skipBottomScrollForJumpRef.current) {
+      skipBottomScrollForJumpRef.current = false;
+      return;
+    }
+
     if (switchedConversation || isNearBottomRef.current || forceScrollRef.current) {
       endOfMessagesRef.current?.scrollIntoView({ behavior: (switchedConversation || forceScrollRef.current) ? 'auto' : 'smooth' });
       forceScrollRef.current = false;
     }
-  }, [messages, conversationId]);
+  }, [messages, conversationId, targetMessageId]);
 
   const handleScroll = () => {
     const el = scrollContainerRef.current;
@@ -781,6 +843,18 @@ export default function MessageThread({ conversationId, conversation, newMessage
           <div className="mb-2 flex items-center gap-2 text-xs text-[var(--color-status-error)] bg-red-50 border border-red-200 rounded-lg px-3 py-2">
             <AlertCircle size={14} className="flex-shrink-0" />
             {attachmentError}
+          </div>
+        )}
+
+        {isWindowed && (
+          <div className="mb-2 flex justify-center">
+            <button
+              type="button"
+              onClick={() => void handleReturnToLatest()}
+              className="px-3.5 py-1.5 rounded-full text-xs font-semibold bg-emerald-50 text-[var(--color-brand-active)] border border-emerald-200 hover:bg-emerald-100 shadow-sm transition-colors"
+            >
+              Viewing older messages · Jump to latest
+            </button>
           </div>
         )}
 

@@ -175,4 +175,39 @@ describe('AppShell', () => {
       expect.objectContaining({ method: 'POST' })
     );
   });
+
+  it('shows pending login approval count badge on the Team sidebar icon for admins', async () => {
+    global.fetch = jest.fn().mockImplementation((url: string) => {
+      if (typeof url === 'string' && url.includes('/api/admin/login-otps')) {
+        return Promise.resolve({
+          ok: true,
+          json: async () => ({
+            status: 'success',
+            data: [{ id: 'otp-1' }, { id: 'otp-2' }],
+          }),
+        });
+      }
+      if (typeof url === 'string' && url.includes('/api/admin/business-settings/status')) {
+        return Promise.resolve({
+          ok: true,
+          json: async () => ({ status: 'success', data: { is_open: true } }),
+        });
+      }
+      return Promise.resolve({
+        ok: true,
+        json: async () => ({
+          status: 'success',
+          data: { id: '1', email: 'admin@test.com', full_name: 'Ada Admin', role: 'ADMIN' },
+        }),
+      });
+    }) as jest.Mock;
+
+    render(<AuthProvider><AppShell><div>Content</div></AppShell></AuthProvider>);
+    await waitFor(() => screen.getByTitle('Team'));
+
+    await waitFor(() => {
+      const teamLink = screen.getByTitle('Team');
+      expect(teamLink).toHaveTextContent('2');
+    });
+  });
 });

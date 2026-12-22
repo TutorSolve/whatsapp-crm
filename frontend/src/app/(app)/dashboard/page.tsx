@@ -11,7 +11,7 @@ import type { CurrentUser } from '@/types/auth';
 import type { Conversation } from '@/types/inbox';
 
 function InboxContent({ currentUser }: { currentUser: CurrentUser }) {
-  const { conversations, setConversations, loadError, newMessage, messageStatusUpdate, isConnected, markAsRead, isLoading, isFetchingMore, hasMore, fetchNextPage, setActiveConversationId, setSearchQuery } = useInbox();
+  const { conversations, setConversations, loadError, newMessage, messageStatusUpdate, isConnected, markAsRead, isLoading, isFetchingMore, hasMore, fetchNextPage, setActiveConversationId, setSearchQuery, messageSearchResults, isSearchingMessages, jumpTarget, jumpedConversation, jumpToMessage, clearJumpTarget } = useInbox();
 
   const [activeChat, setActiveChat] = useState<string | null>(null);
   const [isNoteMode, setIsNoteMode] = useState(false);
@@ -97,7 +97,7 @@ function InboxContent({ currentUser }: { currentUser: CurrentUser }) {
     );
   };
 
-  const activeConversation = conversations.find((c) => c.id === activeChat);
+  const activeConversation = conversations.find((c) => c.id === activeChat) ?? (jumpedConversation?.id === activeChat ? jumpedConversation : undefined);
 
   return (
     <div className="relative flex h-full overflow-hidden bg-gray-50/30">
@@ -125,6 +125,13 @@ function InboxContent({ currentUser }: { currentUser: CurrentUser }) {
           hasMore={hasMore}
           fetchNextPage={fetchNextPage}
           onSearchChange={setSearchQuery}
+          messageResults={messageSearchResults}
+          isSearchingMessages={isSearchingMessages}
+          onSelectMessage={(convId, msgId) => {
+            setActiveChat(convId);
+            jumpToMessage(convId, msgId);
+            if (!isDesktop) window.scrollTo(0, 0);
+          }}
         />
       </div>
 
@@ -144,6 +151,8 @@ function InboxContent({ currentUser }: { currentUser: CurrentUser }) {
           onBack={() => setActiveChat(null)}
           isNoteMode={isNoteMode}
           onNoteModeChange={setIsNoteMode}
+          targetMessageId={jumpTarget?.conversationId === activeChat ? jumpTarget.messageId : null}
+          onJumpHandled={clearJumpTarget}
         />
 
         {/* Floating Action Button for CRM Details */}

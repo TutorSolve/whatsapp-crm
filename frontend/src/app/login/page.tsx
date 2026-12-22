@@ -14,6 +14,49 @@ interface PendingOtpChallenge {
   approval_secret: string;
   ip_address: string;
   expires_in_seconds: number;
+  expires_at?: number;
+}
+
+const PENDING_OTP_STORAGE_KEY = 'tutorsolve_pending_otp';
+
+function readStoredPendingOtp(): PendingOtpChallenge | null {
+  if (typeof window === 'undefined') return null;
+  try {
+    const raw = window.sessionStorage.getItem(PENDING_OTP_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as PendingOtpChallenge;
+    if (!parsed?.otp_session_id || !parsed?.approval_secret) {
+      window.sessionStorage.removeItem(PENDING_OTP_STORAGE_KEY);
+      return null;
+    }
+    if (typeof parsed.expires_at === 'number' && Date.now() >= parsed.expires_at) {
+      window.sessionStorage.removeItem(PENDING_OTP_STORAGE_KEY);
+      return null;
+    }
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+function writeStoredPendingOtp(challenge: PendingOtpChallenge | null): void {
+  if (typeof window === 'undefined') return;
+  try {
+    if (!challenge) {
+      window.sessionStorage.removeItem(PENDING_OTP_STORAGE_KEY);
+      return;
+    }
+    const expiresAt =
+      typeof challenge.expires_at === 'number'
+        ? challenge.expires_at
+        : Date.now() + (challenge.expires_in_seconds || 600) * 1000;
+    window.sessionStorage.setItem(
+      PENDING_OTP_STORAGE_KEY,
+      JSON.stringify({ ...challenge, expires_at: expiresAt })
+    );
+  } catch {
+    // Ignore storage quota / privacy mode errors
+  }
 }
 
 export default function LoginPage() {
@@ -24,12 +67,19 @@ export default function LoginPage() {
   const [showPassword, setShowPassword] = useState(false);
   const [rememberMe, setRememberMe] = useState(false);
 
-  const [pendingOtp, setPendingOtp] = useState<PendingOtpChallenge | null>(null);
+  const [pendingOtp, setPendingOtpState] = useState<PendingOtpChallenge | null>(null);
   const [otpCode, setOtpCode] = useState('');
   const [isOtpRejected, setIsOtpRejected] = useState(false);
   const [error, setError] = useState('');
-  const pendingOtpRef = useRef<PendingOtpChallenge | null>(null);
   const otpCompletedRef = useRef(false);
+
+  const setPendingOtp = useCallback((challenge: PendingOtpChallenge | null) => {
+    writeStoredPendingOtp(challenge);
+    setPendingOtpState(challenge);
+    if (challenge) {
+      otpCompletedRef.current = false;
+    }
+  }, []);
 
   const cancelOtpSession = useCallback((challenge: PendingOtpChallenge | null) => {
     if (!challenge) return;
@@ -44,27 +94,16 @@ export default function LoginPage() {
     }).catch(() => undefined);
   }, []);
 
+  // Restore unexpired pending OTP challenge after page reload / mobile tab refresh.
   useEffect(() => {
-    pendingOtpRef.current = pendingOtp;
-    if (pendingOtp) {
+    const stored = readStoredPendingOtp();
+    if (!stored) return;
+    const timer = setTimeout(() => {
+      setPendingOtpState(stored);
       otpCompletedRef.current = false;
-    }
-  }, [pendingOtp]);
-
-  useEffect(() => {
-    const handlePageHide = () => {
-      if (!otpCompletedRef.current && pendingOtpRef.current) {
-        const current = pendingOtpRef.current;
-        pendingOtpRef.current = null;
-        cancelOtpSession(current);
-      }
-    };
-    window.addEventListener('pagehide', handlePageHide);
-    return () => {
-      window.removeEventListener('pagehide', handlePageHide);
-      handlePageHide();
-    };
-  }, [cancelOtpSession]);
+    }, 0);
+    return () => clearTimeout(timer);
+  }, []);
 
   const redirectByRole = useCallback(
     (role?: string) => {
@@ -101,6 +140,7 @@ export default function LoginPage() {
         }
         if (payload?.status === 'success' && payload?.data?.user) {
           otpCompletedRef.current = true;
+          writeStoredPendingOtp(null);
           redirectByRole(payload.data.user.role);
         }
       } catch {
@@ -119,7 +159,7 @@ export default function LoginPage() {
       setError('');
     }, 3000);
     return () => clearTimeout(redirectTimer);
-  }, [isOtpRejected]);
+  }, [isOtpRejected, setPendingOtp]);
 
   const handleLogin = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -201,6 +241,7 @@ export default function LoginPage() {
       }
 
       otpCompletedRef.current = true;
+      writeStoredPendingOtp(null);
       redirectByRole(payload.data.user.role);
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : 'Failed to verify OTP');
@@ -254,7 +295,6 @@ export default function LoginPage() {
               onClick={() => {
                 otpCompletedRef.current = true;
                 cancelOtpSession(pendingOtp);
-                pendingOtpRef.current = null;
                 setPendingOtp(null);
                 setOtpCode('');
                 setIsOtpRejected(false);

@@ -419,12 +419,12 @@ class WhatsAppService:
             existing_cust_data = customer_snapshot.to_dict() if customer_exists else {}
 
             if customer_exists and existing_cust_data.get("is_blocked"):
-                return None, False, None, None, None, None
+                return None, False, None, None, None, None, None
 
             query = convs_ref.where("customer_id", "==", phone_hash_val).limit(1)
             results = list(query.stream(transaction=transaction))
             if results and results[0].to_dict().get("status") == "BLOCKED":
-                return None, False, None, None, None, None
+                return None, False, None, None, None, None, None
 
             new_masked_id = None
             if not customer_exists:
@@ -475,8 +475,10 @@ class WhatsAppService:
 
                 if conv_data.get("status") == "PENDING":
                     needs_reopen = True
+                resolved_assigned_agent_id = conv_data.get("assigned_agent_id")
             else:
                 is_new_window = True
+                resolved_assigned_agent_id = None
 
             # --- Writes last. ---
             if not customer_exists:
@@ -513,6 +515,7 @@ class WhatsAppService:
                 assigned_agent_id = None
                 if round_robin_enabled:
                     assigned_agent_id = _pick_least_loaded_agent(active_agents, all_open_convs)
+                resolved_assigned_agent_id = assigned_agent_id
                 conversation = Conversation(
                     customer_id=phone_hash_val,
                     status="OPEN",
@@ -527,10 +530,10 @@ class WhatsAppService:
             elif needs_reopen:
                 transaction.update(convs_ref.document(conv_id), {"status": "OPEN"})
 
-            return conv_id, is_new_window, resolved_masked_id, resolved_name, resolved_country_code, resolved_country_name
+            return conv_id, is_new_window, resolved_masked_id, resolved_name, resolved_country_code, resolved_country_name, resolved_assigned_agent_id
 
         transaction = db.client.transaction()
-        conversation_id, is_new_window, resolved_masked_id, resolved_name, resolved_country_code, resolved_country_name = get_or_create_customer_and_conversation(transaction)
+        conversation_id, is_new_window, resolved_masked_id, resolved_name, resolved_country_code, resolved_country_name, resolved_assigned_agent_id = get_or_create_customer_and_conversation(transaction)
         if not conversation_id:
             logger.info("Dropping incoming message from blocked customer %s", phone_hash_val)
             return
@@ -626,6 +629,18 @@ class WhatsAppService:
                 'preview': preview
             }
         })
+
+        try:
+            from app.services.fcm_service import FcmService
+            FcmService.notify_incoming_message(
+                conversation_id=conversation_id,
+                assigned_agent_id=resolved_assigned_agent_id,
+                masked_id=resolved_masked_id or "",
+                preview=preview,
+                whatsapp_name=resolved_name,
+            )
+        except Exception as exc:
+            logger.warning("Incoming message FCM push skipped: %s", exc)
 
         # Auto-read heuristic: A customer reply implies they have seen/read prior outbound messages
         conv_messages = list(
