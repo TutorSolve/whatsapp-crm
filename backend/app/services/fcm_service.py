@@ -124,6 +124,8 @@ class FcmService:
         masked_id: str,
         preview: str,
         whatsapp_name: str | None = None,
+        message_type: str | None = None,
+        media_url: str | None = None,
     ) -> dict:
         """Notify all active Admins and the assigned Agent/Manager without exposing phone numbers."""
         target_docs = list(db.client.collection("users").where("role", "==", "ADMIN").stream())
@@ -137,15 +139,21 @@ class FcmService:
         title = f"Lead {safe_masked}" if safe_masked else "New Message"
         # Redact BEFORE truncating so a number straddling char 140 cannot leak a suffix.
         body = _redact_phone_numbers(preview or "New WhatsApp message")[:140]
+        data_payload = {
+            "type": "new_message",
+            "conversation_id": conversation_id,
+            "masked_id": safe_masked,
+        }
+        if message_type:
+            # FCM reserves the key name "message_type", so use "msg_kind".
+            data_payload["msg_kind"] = str(message_type).upper()
+        if media_url and str(media_url).startswith("/api/media/"):
+            data_payload["media_url"] = str(media_url)
         return FcmService.send_to_tokens(
             tokens,
             title=title,
             body=body,
-            data={
-                "type": "new_message",
-                "conversation_id": conversation_id,
-                "masked_id": safe_masked,
-            },
+            data=data_payload,
             token_owner_map=owner_map,
         )
 

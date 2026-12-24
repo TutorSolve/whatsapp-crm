@@ -1,3 +1,4 @@
+from datetime import datetime, timedelta, timezone
 from flask import Blueprint, jsonify, g, request
 from app.core.auth_middleware import require_role
 from app.core.audit import get_client_ip, log_audit_event
@@ -41,6 +42,21 @@ def _serialize_conversation(conv_doc, agent_name_cache: dict[str, str | None]) -
             agent_name_cache[assigned_agent_id] = (agent_doc.to_dict() or {}).get("full_name") if agent_doc.exists else None
         assigned_agent_name = agent_name_cache[assigned_agent_id]
 
+    pinned_message_id = conv.get("pinned_message_id")
+    pinned_message_preview = conv.get("pinned_message_preview")
+    pinned_expires_at = conv.get("pinned_expires_at")
+    if pinned_message_id and pinned_expires_at:
+        try:
+            exp_dt = pinned_expires_at if hasattr(pinned_expires_at, "tzinfo") else datetime.fromisoformat(str(pinned_expires_at).replace("Z", "+00:00"))
+            if exp_dt.tzinfo is None:
+                exp_dt = exp_dt.replace(tzinfo=timezone.utc)
+            if datetime.now(timezone.utc) > exp_dt:
+                pinned_message_id = None
+                pinned_message_preview = None
+                pinned_expires_at = None
+        except Exception:
+            pass
+
     return {
         "id": conv.get("id") or conv_doc.id,
         "status": conv.get("status"),
@@ -52,6 +68,9 @@ def _serialize_conversation(conv_doc, agent_name_cache: dict[str, str | None]) -
         "assigned_agent_id": assigned_agent_id,
         "assigned_agent_name": assigned_agent_name,
         "is_blocked": conv.get("is_blocked", False) or conv.get("status") == "BLOCKED",
+        "pinned_message_id": pinned_message_id,
+        "pinned_message_preview": pinned_message_preview,
+        "pinned_expires_at": pinned_expires_at.isoformat() if hasattr(pinned_expires_at, "isoformat") else str(pinned_expires_at) if pinned_expires_at else None,
         "masked_id": cust.get("masked_id"),
         "whatsapp_name": cust.get("whatsapp_name"),
         "country_code": cust.get("country_code"),
@@ -248,6 +267,19 @@ def get_messages(conversation_id):
                 agent_name_cache[sender_id] = agent_doc.to_dict().get("full_name") if agent_doc.exists else None
             sender_name = agent_name_cache[sender_id]
             
+        pin_exp = msg.get("pin_expires_at")
+        is_pinned = bool(msg.get("is_pinned", False))
+        if is_pinned and pin_exp:
+            try:
+                exp_dt = pin_exp if hasattr(pin_exp, "tzinfo") else datetime.fromisoformat(str(pin_exp).replace("Z", "+00:00"))
+                if exp_dt.tzinfo is None:
+                    exp_dt = exp_dt.replace(tzinfo=timezone.utc)
+                if datetime.now(timezone.utc) > exp_dt:
+                    is_pinned = False
+                    pin_exp = None
+            except Exception:
+                pass
+
         msg_data.append({
             "id": msg.get("id"),
             "direction": msg.get("direction"),
@@ -259,6 +291,9 @@ def get_messages(conversation_id):
             "media_filename": msg.get("media_filename"),
             "reply_to_message_id": msg.get("reply_to_message_id"),
             "reply_to_preview": msg.get("reply_to_preview"),
+            "is_pinned": is_pinned,
+            "pin_expires_at": pin_exp.isoformat() if hasattr(pin_exp, "isoformat") else str(pin_exp) if pin_exp else None,
+            "order_details": msg.get("order_details"),
             "delivery_status": msg.get("delivery_status"),
             "timestamp": ts.isoformat() if hasattr(ts, "isoformat") else str(ts),
             "sender_name": sender_name
@@ -410,7 +445,7 @@ def send_message(conversation_id):
 
             file_bytes = file.read()
             mime_type = file.mimetype
-            filename = file.filename
+            filename = (request.form.get('filename') or '').strip() or file.filename
             success, error = WhatsAppService.send_media_message(
                 conversation_id, file_bytes, mime_type, filename, text,
                 sender_id=g.current_user.get("id"),
@@ -807,3 +842,301 @@ def unblock_conversation(conversation_id):
         return jsonify({"status": "error", "message": "Customer not found"}), 404
     except Exception as e:
         return jsonify({"status": "error", "message": str(e)}), 500
+
+
+@bp.route('/<conversation_id>/messages/<message_id>/pin', methods=['PATCH'])
+@require_role('ADMIN', 'MANAGER', 'AGENT')
+def pin_message(conversation_id, message_id):
+    """Pin or unpin a message within a conversation (24h, 7d, forever, unpin)."""
+    from datetime import timedelta
+
+    data = request.get_json(silent=True) or {}
+    duration = str(data.get("duration") or ("unpin" if data.get("pinned") is False else "24h")).strip().lower()
+    if duration not in ("24h", "7d", "forever", "unpin"):
+        return jsonify({"status": "error", "message": "Invalid pin duration. Use 24h, 7d, forever, or unpin."}), 400
+
+    conv_ref = db.client.collection("conversations").document(conversation_id)
+    msg_ref = db.client.collection("messages").document(message_id)
+    now = datetime.now(timezone.utc)
+
+    def _txn_get(ref, transaction):
+        res = transaction.get(ref)
+        return next(iter(res)) if hasattr(res, "__iter__") else res
+
+    def _apply_pin(transaction):
+        conv_snap = _txn_get(conv_ref, transaction)
+        if not conv_snap.exists:
+            return None, ("Conversation not found", 404)
+        conv_data = conv_snap.to_dict() or {}
+
+        msg_snap = _txn_get(msg_ref, transaction)
+        if not msg_snap.exists:
+            return None, ("Message not found", 404)
+        msg_data = msg_snap.to_dict() or {}
+        if msg_data.get("conversation_id") != conversation_id:
+            return None, ("Message does not belong to this conversation", 400)
+
+        def _update(ref, updates):
+            transaction.update(ref, updates)
+
+        if duration == "unpin":
+            current_pinned_id = conv_data.get("pinned_message_id")
+            if current_pinned_id and current_pinned_id != message_id:
+                # Stale unpin: another message replaced this pin — clear only this message's flag
+                _update(msg_ref, {"is_pinned": False, "pin_expires_at": None})
+                return None, ("This message is no longer the pinned message", 409)
+
+            _update(msg_ref, {"is_pinned": False, "pin_expires_at": None})
+            _update(conv_ref, {
+                "pinned_message_id": None,
+                "pinned_message_preview": None,
+                "pinned_message_at": None,
+                "pinned_expires_at": None,
+                "updated_at": now,
+            })
+            return {
+                "conversation_id": conversation_id,
+                "message_id": message_id,
+                "pinned_message_id": None,
+                "pinned_message_preview": None,
+                "pinned_expires_at": None,
+                "unpinned": True,
+            }, None
+
+        prev_pinned_id = conv_data.get("pinned_message_id")
+        if prev_pinned_id and prev_pinned_id != message_id:
+            prev_ref = db.client.collection("messages").document(prev_pinned_id)
+            prev_snap = _txn_get(prev_ref, transaction)
+            if prev_snap.exists:
+                _update(prev_ref, {"is_pinned": False, "pin_expires_at": None})
+
+        expires_at = None
+        if duration == "24h":
+            expires_at = now + timedelta(hours=24)
+        elif duration == "7d":
+            expires_at = now + timedelta(days=7)
+
+        preview = (msg_data.get("text_body") or msg_data.get("media_filename") or msg_data.get("message_type") or "Message")[:120]
+        _update(msg_ref, {"is_pinned": True, "pin_expires_at": expires_at})
+        _update(conv_ref, {
+            "pinned_message_id": message_id,
+            "pinned_message_preview": preview,
+            "pinned_message_at": now,
+            "pinned_expires_at": expires_at,
+            "updated_at": now,
+        })
+        return {
+            "conversation_id": conversation_id,
+            "message_id": message_id,
+            "pinned_message_id": message_id,
+            "pinned_message_preview": preview,
+            "pinned_expires_at": expires_at.isoformat() if expires_at else None,
+            "unpinned": False,
+        }, None
+
+    # Always execute inside a Firestore transaction; never fall back to separate non-atomic writes.
+    from google.cloud import firestore as gc_firestore
+
+    txn = db.client.transaction()
+
+    @gc_firestore.transactional
+    def _txn_runner(transaction):
+        return _apply_pin(transaction)
+
+    try:
+        payload, error_result = _txn_runner(txn)
+    except Exception:
+        return jsonify({"status": "error", "message": "Failed to update pin state atomically"}), 500
+
+    if error_result:
+        err_msg, status_code = error_result
+        return jsonify({"status": "error", "message": err_msg}), status_code
+
+    from app.core.socket_events import socketio
+    socketio.emit("message_pinned", payload)
+    log_audit_event(
+        user_id=g.current_user.get("id"),
+        action="MESSAGE_UNPINNED" if duration == "unpin" else "MESSAGE_PINNED",
+        entity_type="MESSAGE",
+        entity_id=message_id,
+        ip_address=get_client_ip(),
+        details={"conversation_id": conversation_id, "duration": duration},
+    )
+    return jsonify({"status": "success", "data": payload}), 200
+
+
+@bp.route('/<conversation_id>/messages/catalog', methods=['POST'])
+@require_role('ADMIN', 'MANAGER', 'AGENT')
+def send_catalog_message(conversation_id):
+    """Send a WhatsApp interactive catalog_message, single product, or product_list."""
+    import requests
+    from app.core.config import WHATSAPP_ACCESS_TOKEN, WHATSAPP_PHONE_NUMBER_ID
+    from app.core.security import decrypt_phone
+    from app.models.message import Message
+    from app.core.socket_events import socketio
+
+    data = request.get_json(silent=True) or {}
+    cat_type = str(data.get("type") or "catalog_message").strip().lower()
+    if cat_type not in ("catalog_message", "product", "product_list"):
+        return jsonify({"status": "error", "message": "Invalid catalog message type"}), 400
+
+    conv_ref = db.client.collection("conversations").document(conversation_id)
+    conv_snap = conv_ref.get()
+    if not conv_snap.exists:
+        return jsonify({"status": "error", "message": "Conversation not found"}), 404
+
+    conv_data = conv_snap.to_dict() or {}
+    if conv_data.get("is_blocked") or conv_data.get("status") == "BLOCKED":
+        return jsonify({"status": "error", "message": "Cannot send messages to a blocked customer"}), 403
+
+    expires_at = conv_data.get("whatsapp_window_expires_at")
+    if expires_at:
+        exp_dt = expires_at if hasattr(expires_at, "tzinfo") else datetime.fromisoformat(str(expires_at).replace("Z", "+00:00"))
+        if exp_dt.tzinfo is None:
+            exp_dt = exp_dt.replace(tzinfo=timezone.utc)
+        if datetime.now(timezone.utc) > exp_dt:
+            return jsonify({
+                "status": "error",
+                "message": "The 24-hour WhatsApp window has closed. You cannot send standard messages until the customer replies.",
+            }), 403
+
+    customer_id = conv_data.get("customer_id")
+    cust_snap = db.client.collection("customers").document(customer_id).get() if customer_id else None
+    cust_data = (cust_snap.to_dict() or {}) if (cust_snap and cust_snap.exists) else {}
+    if cust_data.get("is_blocked"):
+        return jsonify({"status": "error", "message": "Cannot send messages to a blocked customer"}), 403
+
+    body_text = (data.get("body_text") or "Browse our catalog below").strip()
+    header_text = (data.get("header_text") or "TutorSolve Catalog").strip()
+    catalog_id = (data.get("catalog_id") or "").strip()
+    product_id = (data.get("product_retailer_id") or "").strip()
+    product_ids = [str(p).strip() for p in (data.get("product_retailer_ids") or []) if str(p).strip()][:30]
+
+    if cat_type == "product" and not product_id:
+        return jsonify({"status": "error", "message": "product_retailer_id is required for single product"}), 400
+    if cat_type == "product_list" and not product_ids:
+        return jsonify({"status": "error", "message": "product_retailer_ids is required for product_list"}), 400
+    if cat_type in ("product", "product_list") and not catalog_id:
+        return jsonify({"status": "error", "message": "catalog_id is required for product messages"}), 400
+
+    # Require real Meta credentials — never record a false SENT message
+    if (
+        not WHATSAPP_ACCESS_TOKEN
+        or WHATSAPP_ACCESS_TOKEN == "dummy_access_token"
+        or not WHATSAPP_PHONE_NUMBER_ID
+        or WHATSAPP_PHONE_NUMBER_ID == "dummy_phone_id"
+    ):
+        return jsonify({
+            "status": "error",
+            "message": "WhatsApp Cloud API credentials are not configured.",
+        }), 503
+
+    try:
+        to_phone = decrypt_phone(cust_data.get("real_phone_number_encrypted"))
+    except Exception as exc:
+        return jsonify({"status": "error", "message": f"Unable to resolve recipient: {exc}"}), 400
+
+    if cat_type == "catalog_message":
+        interactive = {
+            "type": "catalog_message",
+            "body": {"text": body_text},
+            "action": {"name": "catalog_message"},
+        }
+    elif cat_type == "product":
+        interactive = {
+            "type": "product",
+            "body": {"text": body_text},
+            "action": {"catalog_id": catalog_id, "product_retailer_id": product_id},
+        }
+    else:
+        interactive = {
+            "type": "product_list",
+            "header": {"type": "text", "text": header_text},
+            "body": {"text": body_text},
+            "action": {
+                "catalog_id": catalog_id,
+                "sections": [
+                    {
+                        "title": "Products",
+                        "product_items": [{"product_retailer_id": pid} for pid in product_ids],
+                    }
+                ],
+            },
+        }
+
+    try:
+        resp = requests.post(
+            f"https://graph.facebook.com/v25.0/{WHATSAPP_PHONE_NUMBER_ID}/messages",
+            headers={
+                "Authorization": f"Bearer {WHATSAPP_ACCESS_TOKEN}",
+                "Content-Type": "application/json",
+            },
+            json={
+                "messaging_product": "whatsapp",
+                "to": to_phone,
+                "type": "interactive",
+                "interactive": interactive,
+            },
+            timeout=10,
+        )
+        resp.raise_for_status()
+        meta_msg_id = (resp.json().get("messages") or [{}])[0].get("id")
+    except requests.exceptions.RequestException as exc:
+        return jsonify({"status": "error", "message": f"Failed to send catalog via Meta: {exc}"}), 502
+
+    summary = (
+        f"Shared catalog: {body_text}"
+        if cat_type == "catalog_message"
+        else f"Shared product: {product_id}"
+        if cat_type == "product"
+        else f"Shared {len(product_ids)} products"
+    )
+    now = datetime.now(timezone.utc)
+    msg = Message(
+        conversation_id=conversation_id,
+        sender_type="AGENT",
+        sender_id=g.current_user.get("id"),
+        message_type="CATALOG",
+        direction="OUTBOUND",
+        delivery_status="SENT",
+        text_body=summary,
+        meta_message_id=meta_msg_id,
+        order_details={
+            "catalog_type": cat_type,
+            "catalog_id": catalog_id,
+            "header_text": header_text,
+            "body_text": body_text,
+            "product_retailer_id": product_id or None,
+            "product_retailer_ids": product_ids or None,
+        },
+        timestamp=now,
+    )
+    db.client.collection("messages").document(msg.id).set(msg.to_dict())
+    conv_ref.update({
+        "last_message_preview": summary[:120],
+        "last_message_at": now,
+        "updated_at": now,
+    })
+
+    msg_out = {
+        "id": msg.id,
+        "conversation_id": conversation_id,
+        "direction": "OUTBOUND",
+        "sender_type": "AGENT",
+        "sender_id": msg.sender_id,
+        "message_type": "CATALOG",
+        "text_body": msg.text_body,
+        "order_details": msg.order_details,
+        "delivery_status": "SENT",
+        "timestamp": now.isoformat(),
+    }
+    socketio.emit("new_message", {"conversation_id": conversation_id, "message": msg_out})
+    log_audit_event(
+        user_id=g.current_user.get("id"),
+        action="MESSAGE_SENT",
+        entity_type="MESSAGE",
+        entity_id=msg.id,
+        ip_address=get_client_ip(),
+        details={"conversation_id": conversation_id, "message_type": "CATALOG", "catalog_type": cat_type},
+    )
+    return jsonify({"status": "success", "data": msg_out}), 200

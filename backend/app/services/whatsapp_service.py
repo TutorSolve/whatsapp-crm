@@ -1,4 +1,5 @@
 import logging
+import os
 import requests
 from google.cloud import firestore
 from app.db.firebase import db
@@ -377,7 +378,8 @@ class WhatsAppService:
     def process_incoming_message(
         phone: str, name: str, text: str | None, meta_message_id: str | None = None,
         media_id: str | None = None, mime_type: str | None = None, msg_type: str = 'text',
-        filename: str | None = None, reply_to_meta_message_id: str | None = None
+        filename: str | None = None, reply_to_meta_message_id: str | None = None,
+        order_details: dict | None = None
     ) -> None:
         if not phone or not isinstance(phone, str) or not phone.strip():
             raise ValueError("Phone number is required")
@@ -590,6 +592,7 @@ class WhatsAppService:
             media_filename=filename,
             reply_to_message_id=reply_to_message_id,
             reply_to_preview=reply_to_preview,
+            order_details=order_details,
             direction="INBOUND",
             delivery_status="DELIVERED"
         )
@@ -622,6 +625,7 @@ class WhatsAppService:
                 'media_filename': filename,
                 'reply_to_message_id': reply_to_message_id,
                 'reply_to_preview': reply_to_preview,
+                'order_details': order_details,
                 'direction': 'INBOUND',
                 'sender_type': 'CUSTOMER',
                 'message_type': message_type,
@@ -638,6 +642,8 @@ class WhatsAppService:
                 masked_id=resolved_masked_id or "",
                 preview=preview,
                 whatsapp_name=resolved_name,
+                message_type=message_type,
+                media_url=media_url,
             )
         except Exception as exc:
             logger.warning("Incoming message FCM push skipped: %s", exc)
@@ -808,6 +814,98 @@ class WhatsAppService:
             to_phone = decrypt_phone(cust_data.get("real_phone_number_encrypted"))
         except ValueError as e:
             return False, str(e)
+
+        # Step 0a: Cloud-host .zip / .exe files and deliver a download link via Meta text API
+        from app.services.hosted_media_service import HostedMediaService, is_hosted_archive
+        if is_hosted_archive(filename):
+            if len(file_bytes) > MAX_DOCUMENT_SIZE_BYTES:
+                return False, "Hosted files cannot exceed 100MB."
+            hosted = HostedMediaService.save_hosted_file(file_bytes, filename, mime_type)
+            url_path = hosted["url_path"]
+            safe_name = hosted["filename"]
+            resolved_mime = hosted["mime_type"]
+
+            base_url = (os.environ.get("PUBLIC_API_BASE_URL") or "").strip().rstrip("/")
+            if not base_url:
+                try:
+                    from flask import has_request_context, request as flask_request
+                    if has_request_context():
+                        base_url = flask_request.url_root.rstrip("/")
+                except Exception:
+                    base_url = ""
+            download_url = f"{base_url}{url_path}" if base_url else url_path
+            link_text = f"{text}\n\nDownload {safe_name}: {download_url}" if text else f"Download {safe_name}: {download_url}"
+
+            send_url = f"https://graph.facebook.com/v25.0/{WHATSAPP_PHONE_NUMBER_ID}/messages"
+            json_headers = {
+                "Authorization": f"Bearer {WHATSAPP_ACCESS_TOKEN}",
+                "Content-Type": "application/json",
+            }
+            payload = {
+                "messaging_product": "whatsapp",
+                "to": to_phone,
+                "type": "text",
+                "text": {"body": link_text, "preview_url": False},
+            }
+            if target_wamid:
+                payload["context"] = {"message_id": target_wamid}
+            if WHATSAPP_BUSINESS_ACCOUNT_ID and WHATSAPP_BUSINESS_ACCOUNT_ID != "dummy_waba_id":
+                payload["messaging_account_id"] = WHATSAPP_BUSINESS_ACCOUNT_ID
+
+            try:
+                send_resp = requests.post(send_url, headers=json_headers, json=payload, timeout=10)
+                send_resp.raise_for_status()
+            except requests.exceptions.RequestException as e:
+                err_msg = _extract_meta_error(e)
+                return False, f"Failed to send hosted file link: {err_msg}"
+
+            outbound_msg = Message(
+                conversation_id=conversation_id,
+                sender_type="AGENT",
+                sender_id=sender_id,
+                message_type="DOCUMENT",
+                text_body=link_text,
+                media_url=url_path,
+                media_mime_type=resolved_mime,
+                media_filename=safe_name,
+                reply_to_message_id=reply_to_message_id if reply_to_preview else None,
+                reply_to_preview=reply_to_preview,
+                direction="OUTBOUND",
+                delivery_status="SENT",
+            )
+            meta_msg_id = send_resp.json().get("messages", [{}])[0].get("id")
+            if meta_msg_id:
+                outbound_msg.meta_message_id = meta_msg_id
+
+            db.client.collection("messages").document(outbound_msg.id).set(outbound_msg.to_dict())
+
+            now = datetime.now(timezone.utc)
+            preview = _build_message_preview(safe_name, "DOCUMENT")
+            convs_ref.document(conversation_id).update({
+                "last_message_preview": preview,
+                "last_message_at": now,
+            })
+
+            from app.core.socket_events import socketio
+            socketio.emit('new_message', {
+                'conversation_id': conversation_id,
+                'message': {
+                    'id': outbound_msg.id,
+                    'text_body': link_text,
+                    'media_url': url_path,
+                    'media_mime_type': resolved_mime,
+                    'media_filename': safe_name,
+                    'reply_to_message_id': outbound_msg.reply_to_message_id,
+                    'reply_to_preview': reply_to_preview,
+                    'direction': 'OUTBOUND',
+                    'sender_type': 'AGENT',
+                    'message_type': 'DOCUMENT',
+                    'delivery_status': 'SENT',
+                    'timestamp': now.isoformat(),
+                    'preview': preview,
+                },
+            })
+            return outbound_msg.to_dict(), None
 
         # Step 0: Validate & normalize media
         canonical_mime, msg_type, norm_err = _normalize_media_payload(filename, mime_type, file_bytes)

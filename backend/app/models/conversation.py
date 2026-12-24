@@ -20,6 +20,10 @@ class Conversation:
     last_customer_message_at: Optional[datetime] = None
     whatsapp_window_expires_at: Optional[datetime] = None
     is_blocked: bool = False
+    pinned_message_id: Optional[str] = None
+    pinned_message_preview: Optional[str] = None
+    pinned_message_at: Optional[datetime] = None
+    pinned_expires_at: Optional[datetime] = None
     created_at: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
     updated_at: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
 
@@ -37,6 +41,10 @@ class Conversation:
             "last_customer_message_at": self.last_customer_message_at,
             "whatsapp_window_expires_at": self.whatsapp_window_expires_at,
             "is_blocked": self.is_blocked,
+            "pinned_message_id": self.pinned_message_id,
+            "pinned_message_preview": self.pinned_message_preview,
+            "pinned_message_at": self.pinned_message_at,
+            "pinned_expires_at": self.pinned_expires_at,
             "created_at": self.created_at,
             "updated_at": self.updated_at
         }

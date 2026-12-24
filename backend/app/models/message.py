@@ -25,6 +25,9 @@ class Message:
     media_filename: Optional[str] = None
     reply_to_message_id: Optional[str] = None
     reply_to_preview: Optional[dict] = None
+    is_pinned: bool = False
+    pin_expires_at: Optional[datetime] = None
+    order_details: Optional[dict] = None
     timestamp: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
     search_tokens: list[str] = field(default_factory=list)
 
@@ -46,6 +49,9 @@ class Message:
             "media_filename": self.media_filename,
             "reply_to_message_id": self.reply_to_message_id,
             "reply_to_preview": self.reply_to_preview,
+            "is_pinned": self.is_pinned,
+            "pin_expires_at": self.pin_expires_at,
+            "order_details": self.order_details,
             "direction": self.direction,
             "delivery_status": self.delivery_status,
             "timestamp": self.timestamp,
