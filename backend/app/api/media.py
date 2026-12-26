@@ -93,3 +93,30 @@ def proxy_media(media_id):
         body = getattr(e.response, "text", str(e))
         logger.warning("Failed to download media from Meta (HTTP %s): %s", status, body)
         return jsonify({"status": "error", "message": "Failed to download media from Meta"}), status
+
+
+@bp.route('/hosted/<file_id>/<filename>', methods=['GET'])
+def serve_hosted_file(file_id, filename):
+    """Serve hosted archive/executable (.zip/.exe) files via opaque file_id for WhatsApp download links."""
+    if not re.match(r"^[a-zA-Z0-9_-]{8,64}$", file_id):
+        return jsonify({"status": "error", "message": "Invalid file id"}), 400
+
+    from app.services.hosted_media_service import HostedFileExpiredError, HostedMediaService
+
+    try:
+        result = HostedMediaService.get_hosted_file(file_id)
+    except HostedFileExpiredError as exc:
+        return jsonify({"status": "error", "message": str(exc)}), 410
+    if not result:
+        return jsonify({"status": "error", "message": "File not found"}), 404
+
+    file_bytes, mime_type, stored_filename = result
+    download_name = stored_filename or filename
+    safe_type = mime_type if mime_type in ("application/zip", "application/octet-stream") else "application/octet-stream"
+    resp = Response(file_bytes, content_type=safe_type)
+    cd = _format_content_disposition(download_name, True, file_id)
+    if cd:
+        resp.headers["Content-Disposition"] = cd
+    resp.headers["X-Content-Type-Options"] = "nosniff"
+    resp.headers["Cache-Control"] = "private, max-age=3600"
+    return resp

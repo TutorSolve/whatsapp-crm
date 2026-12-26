@@ -264,8 +264,8 @@ def test_whatsapp_webhook_receive_unsupported_media(client, mock_db_client):
                         "from": "16505551234",
                         "id": "wamid.123",
                         "timestamp": "1603059201",
-                        "type": "sticker",
-                        "sticker": {"id": "sticker123"}
+                        "type": "location",
+                        "location": {"latitude": 28.6, "longitude": 77.2}
                     }]
                 }
             }]
@@ -275,7 +275,40 @@ def test_whatsapp_webhook_receive_unsupported_media(client, mock_db_client):
     response = _post_signed_webhook(client, sticker_payload)
     assert response.status_code == 200
     assert response.get_json()["status"] == "ignored"
-    assert response.get_json()["reason"] == "unsupported_type_sticker"
+    assert response.get_json()["reason"] == "unsupported_type_location"
+
+
+def test_whatsapp_webhook_accepts_sticker(client, mock_db_client):
+    """Test that inbound sticker webhooks are accepted and persisted as STICKER messages."""
+    sticker_payload = {
+        "object": "whatsapp_business_account",
+        "entry": [{
+            "id": "123",
+            "changes": [{
+                "field": "messages",
+                "value": {
+                    "messaging_product": "whatsapp",
+                    "contacts": [{"profile": {"name": "Sticker User"}, "wa_id": "16505558888"}],
+                    "messages": [{
+                        "from": "16505558888",
+                        "id": "wamid.sticker-1",
+                        "timestamp": "1603059201",
+                        "type": "sticker",
+                        "sticker": {"id": "sticker123", "mime_type": "image/webp"}
+                    }]
+                }
+            }]
+        }]
+    }
+
+    response = _post_signed_webhook(client, sticker_payload)
+    assert response.status_code == 200
+    body = response.get_json()
+    assert body["status"] == "success"
+    messages = [doc.to_dict() for doc in mock_db_client.collection("messages").stream()]
+    sticker_msgs = [m for m in messages if m.get("meta_message_id") == "wamid.sticker-1"]
+    assert len(sticker_msgs) == 1
+    assert sticker_msgs[0]["message_type"] == "STICKER"
 
 def test_whatsapp_webhook_malformed_payload(client):
     """

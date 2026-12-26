@@ -121,7 +121,7 @@ def webhook():
                 msg_type = message['type']
                 
                 # Valid message types we support
-                supported_types = ['text', 'image', 'video', 'document', 'audio']
+                supported_types = ['text', 'image', 'video', 'document', 'audio', 'sticker', 'order']
                 if msg_type not in supported_types:
                     return jsonify({"status": "ignored", "reason": f"unsupported_type_{msg_type}"}), 200
 
@@ -142,8 +142,18 @@ def webhook():
                 mime_type = None
                 
                 filename = None
+                order_details = None
                 if msg_type == 'text':
                     text_body = message.get('text', {}).get('body')
+                elif msg_type == 'order':
+                    order_obj = message.get('order', {}) or {}
+                    items = order_obj.get('product_items') or []
+                    order_details = {
+                        'catalog_id': order_obj.get('catalog_id'),
+                        'text': order_obj.get('text') or '',
+                        'product_items': items,
+                    }
+                    text_body = order_obj.get('text') or f"Order received ({len(items)} item{'s' if len(items) != 1 else ''})"
                 else:
                     media_obj = message.get(msg_type, {})
                     media_id = media_obj.get('id')
@@ -156,7 +166,8 @@ def webhook():
                     WhatsAppService.process_incoming_message(
                         phone=phone, name=name, text=text_body, meta_message_id=meta_message_id,
                         media_id=media_id, mime_type=mime_type, msg_type=msg_type, filename=filename,
-                        reply_to_meta_message_id=reply_to_meta_message_id
+                        reply_to_meta_message_id=reply_to_meta_message_id,
+                        order_details=order_details,
                     )
                 except Exception:
                     # Meta retries on anything but 200, which would hammer us with the same

@@ -490,3 +490,75 @@ def delete_quick_reply(reply_id):
         logger.exception("Unexpected error in %s", request.path)
         return jsonify({"status": "error", "message": GENERIC_ERROR_MESSAGE}), 500
 
+
+@bp.route('/catalog', methods=['GET'])
+@require_role('ADMIN', 'MANAGER', 'AGENT')
+def get_catalog():
+    """Fetch WhatsApp product catalogs & products using WHATSAPP_BUSINESS_ACCOUNT_ID."""
+    import requests
+    from app.core.config import WHATSAPP_ACCESS_TOKEN, WHATSAPP_BUSINESS_ACCOUNT_ID
+
+    if not WHATSAPP_ACCESS_TOKEN or not WHATSAPP_BUSINESS_ACCOUNT_ID:
+        return jsonify({
+            "status": "success",
+            "data": {"catalogs": [], "products": [], "configured": False},
+        }), 200
+
+    headers = {"Authorization": f"Bearer {WHATSAPP_ACCESS_TOKEN}"}
+    try:
+        cat_resp = requests.get(
+            f"https://graph.facebook.com/v25.0/{WHATSAPP_BUSINESS_ACCOUNT_ID}/product_catalogs",
+            headers=headers,
+            timeout=10,
+        )
+        cat_resp.raise_for_status()
+        catalogs = cat_resp.json().get("data", []) or []
+
+        products = []
+        max_pages = 10
+        for cat in catalogs:
+            cat_id = cat.get("id")
+            if not cat_id:
+                continue
+            next_url = f"https://graph.facebook.com/v25.0/{cat_id}/products"
+            next_params = {
+                "fields": "id,retailer_id,name,description,price,currency,image_url,availability",
+            }
+            for _ in range(max_pages):
+                if not next_url:
+                    break
+                prod_resp = requests.get(
+                    next_url,
+                    headers=headers,
+                    params=next_params,
+                    timeout=10,
+                )
+                prod_resp.raise_for_status()
+                payload = prod_resp.json() or {}
+                for p in payload.get("data", []) or []:
+                    products.append({
+                        "id": p.get("id"),
+                        "catalog_id": cat_id,
+                        "retailer_id": p.get("retailer_id") or p.get("id"),
+                        "name": p.get("name") or "Product",
+                        "description": p.get("description") or "",
+                        "price": p.get("price") or "",
+                        "currency": p.get("currency") or "",
+                        "image_url": p.get("image_url"),
+                        "availability": p.get("availability"),
+                    })
+                next_url = (payload.get("paging") or {}).get("next")
+                next_params = None
+
+        return jsonify({
+            "status": "success",
+            "data": {"catalogs": catalogs, "products": products, "configured": True},
+        }), 200
+    except requests.exceptions.RequestException as exc:
+        logger.warning("Failed fetching WhatsApp catalog: %s", exc)
+        return jsonify({
+            "status": "error",
+            "message": "Failed to fetch WhatsApp catalog. Ensure WHATSAPP_ACCESS_TOKEN includes catalog_management permission.",
+        }), 502
+
+

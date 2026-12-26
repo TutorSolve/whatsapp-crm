@@ -16,6 +16,8 @@ class MessageSchema(Schema):
     video = fields.Dict(required=False)
     document = fields.Dict(required=False)
     audio = fields.Dict(required=False)
+    sticker = fields.Dict(required=False)
+    order = fields.Dict(required=False)
     class Meta:
         unknown = EXCLUDE
 
